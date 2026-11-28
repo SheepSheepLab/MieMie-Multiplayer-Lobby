@@ -40,6 +40,10 @@ export function startLobbyPresentation({
   dismissLayer(): boolean; resetLayers(): void; onChange(): void; onStop(): void; onError(error: unknown): void;
 }) {
   const doc = host.document;
+  const nativeParent = panel.parentElement;
+  function restoreNativeParent() {
+    if (nativeParent && panel.parentElement === doc.documentElement) nativeParent.append(panel);
+  }
   let stopped = false, active = false, hubForeground = false, pausedByHub = false;
   try {pausedByHub = host.localStorage.getItem(stopKey) === 'true';} catch { /* Session-only if storage is unavailable. */ }
   let route: Route | undefined;
@@ -141,6 +145,7 @@ export function startLobbyPresentation({
         route = undefined;
         nativeWindow?.dispose();
         nativeWindow = undefined;
+        restoreNativeParent();
         resetLayers();
         setActive(false);
         // Hub shutdown revokes leases before it emits hub-disposed. A user stop
@@ -178,6 +183,7 @@ export function startLobbyPresentation({
               const current = () => valid() && lease.isCurrent() && nativeLease === lease && nativeWindow === launcher;
               if (nativeLease !== lease) {
                 resetLayers();
+                restoreNativeParent();
                 nativeLease = lease;
                 panel.dataset.presentation = 'native';
               }
@@ -197,6 +203,10 @@ export function startLobbyPresentation({
         },
         open(lease) {
           if (!valid() || !lease?.isCurrent()) return false;
+          // TT can make body a fixed stacking context below Hub's root-level shield.
+          if (panel.parentElement === doc.body && doc.getElementById('miemie-hub-shell')?.parentElement === doc.documentElement) {
+            doc.documentElement.append(panel);
+          }
           route = {kind: 'surface', close: () => valid() && lease.isCurrent() && api.closePanel(lease)};
           panel.dataset.presentation = 'hub';
           return Promise.resolve(api.showPanel(lease)).then(opened => {if(valid()&&lease.isCurrent())onChange();return opened;});

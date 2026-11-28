@@ -1,9 +1,9 @@
 # 咩咩联机大厅 / MieMie Multiplayer Lobby
 
 咩咩联机大厅是 2–4 人酒馆 AIRP 工具。由房主运行 AI，队友共享剧情并接收各自的状态栏。房间支持公开、暗行动与混合行动、队伍聊天及断线恢复。
-当前正式版本为 1.0.0。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
+当前正式版本为 1.0.1。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
 产品作者及生态发起人为 SheepSheep。SheepSheepLab 是官方开发、维护与发布命名空间。
-从 [1.0.0 正式版](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.0.0) 下载 `MieMie-Multiplayer-Lobby-Extension-1.0.0.json`，在酒馆助手的全局脚本中导入并启用。已经使用咩咩 Hub 的玩家也可通过官方 GitHub 仓库安装或更新。
+从 [1.0.1 正式版](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.0.1) 下载 `MieMie-Multiplayer-Lobby-Extension-1.0.1.json`，在酒馆助手的全局脚本中导入并启用。已经使用咩咩 Hub 的玩家也可通过官方 GitHub 仓库安装或更新。
 
 房主先打开已能正常进行聊天补全的单角色对话，再创建房间并分享六位房间号。队友打开大厅，输入号码和房间密码（如有）后加入。双方沿用各自的酒馆入口，来宾无需配置模型接口，默认流程无需修改网络设置。
 
