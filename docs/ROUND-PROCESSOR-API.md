@@ -35,3 +35,8 @@ function dispose() {
 - 返回 Promise 可让大厅等到处理完成。对回调式 API，在 `process` 调用期间用 `const hold = defer()` 获取本次等待的控制柄，再调用 `hold.complete(text?)` 或 `hold.fail(error)`。完成一个处理器后继续后续处理器，全部完成后大厅提交一次。
 - 每个处理器最多等待 120 秒。出错或超时时大厅保留原有剧情和行动，房主可以重试或停用对应处理器。取消生成、离开绑定聊天或结束房间会触发 `AbortSignal`。脚本应同时终止自己的请求并丢弃迟到结果。
 - 原文含每位玩家独立的状态段。改写公开剧情时应保留 `<userN><status>…</status></userN>`。如果需调用外部服务，应只发送该处理所需内容。已保存的联机楼层带有 `extra.miemie_lobby_result`，处理器在发布前工作。
+
+
+## 联机主请求上下文（1.0.0）
+
+故事规划一类需要在主模型发送之前处理请求的工具，可以在酒馆的 `CHAT_COMPLETION_SETTINGS_READY` 回调中调用 `MieMieMultiplayerLobby.generationContext(payload)`。房主当前的联机生成返回 `{id, input}`，其中 `input` 对应本轮发送给模型的玩家输入，`id` 标识这次尝试。普通酒馆请求返回 `null`，工具继续使用现有的酒馆生成流程。该方法在本地提供主请求上下文，跨玩家数据更新使用 [脚本同步 V2](SCRIPT-SYNC-V2.md)。

@@ -26,8 +26,68 @@ export function validateMapDescriptor(map) {
   return Math.ceil(4 * Math.ceil(map.bytes / 3) / MAP_CHUNK_SIZE);
 }
 
+function mapScripts(items, update) {
+  return items.map(script => Array.isArray(script?.scripts)
+    ? {...update(script),scripts:mapScripts(script.scripts,update)} : update(script));
+}
+
+function sharedScripts(items) {
+  return Array.isArray(items) ? mapScripts(items, script => {
+    if (!isRecord(script)) return script;
+    const copy = {...script};
+    if ('data' in copy) copy.data = {};
+    if (!script.export_with?.button && script.button) copy.button = {...script.button,buttons:[]};
+    return copy;
+  }) : [];
+}
+
+export function sharePreset(preset) {
+  const extensions = preset.extensions ?? {};
+  return {settings:preset.settings,prompts:preset.prompts,prompts_unused:preset.prompts_unused,
+    extensions:{
+      regex_scripts:extensions.regex_scripts ?? [],
+      ...(extensions.tavern_helper?.scripts ? {tavern_helper:{scripts:sharedScripts(extensions.tavern_helper.scripts)}} : {}),
+    }};
+}
+
+export function shareCard(card) {
+  if (!card.data.extensions) return card;
+  const extensions = {...card.data.extensions};
+  delete extensions.TavernHelper_characterScriptVariables;
+  if (extensions.tavern_helper) {
+    const {variables,scripts,...definition} = extensions.tavern_helper;
+    extensions.tavern_helper = {...definition,...(scripts ? {scripts:sharedScripts(scripts)} : {})};
+  }
+  if (extensions.TavernHelper_scripts) extensions.TavernHelper_scripts = sharedScripts(extensions.TavernHelper_scripts);
+  return {...card,data:{...card.data,extensions}};
+}
+
+export function retainLocalScriptData(shared, local) {
+  const localData = new Map();
+  for (const items of [local?.tavern_helper?.scripts,local?.TavernHelper_scripts]) {
+    if (!Array.isArray(items)) continue;
+    mapScripts(items, script => {
+      if (typeof script?.content === 'string' && typeof script.id === 'string' && script.data) localData.set(script.id, script.data);
+      return script;
+    });
+  }
+  const restore = items => mapScripts(items, script => localData.has(script?.id)
+    ? {...script,data:localData.get(script.id)} : script);
+  const result = {...shared};
+  if (shared.tavern_helper || local?.tavern_helper?.variables) {
+    const helper = result.tavern_helper = {...shared.tavern_helper};
+    if (Array.isArray(helper.scripts)) helper.scripts = restore(helper.scripts);
+    if (local?.tavern_helper?.variables) helper.variables = local.tavern_helper.variables;
+  }
+  if (Array.isArray(result.TavernHelper_scripts)) result.TavernHelper_scripts = restore(result.TavernHelper_scripts);
+  if (local?.TavernHelper_characterScriptVariables)
+    result.TavernHelper_characterScriptVariables = local.TavernHelper_characterScriptVariables;
+  return result;
+}
+
 export async function encodeRoomMap(map) {
-  const bytes = encoder.encode(stableJSON(map));
+  const bytes = encoder.encode(stableJSON({...map,card:shareCard(map.card),
+    ...(map.preset ? {preset:{...map.preset,data:sharePreset(map.preset.data)}} : {})}));
   if (bytes.length > maxBytes) throw Error('地图包含的资源超过 16 MB，请缩小图片或移除过大的附件');
   const descriptor = {hash: await sha256(bytes), bytes: bytes.length};
   return {descriptor, data: toBase64(bytes)};
@@ -122,7 +182,7 @@ export function createRoomMapStore(indexedDB) {
     get: key => access('readonly', store => store.get(key)),
     put: (key, value) => access('readwrite', store => store.put(value, key)),
     remove: key => access('readwrite', store => store.delete(key)),
-    async saveAttachment(roomId,hash,blob,maxBytes) {
+    async saveAttachment(roomId,hash,bytes,maxBytes) {
       const db=await database();
       return new Promise((resolve,reject)=>{
         const transaction=db.transaction('maps','readwrite'),store=transaction.objectStore('maps');
@@ -130,15 +190,15 @@ export function createRoomMapStore(indexedDB) {
         let failure;
         request.onsuccess=()=>{
           const entries=request.result??{};
-          const total=Object.values(entries).reduce((sum,size)=>sum+size,0)-(entries[hash]??0)+blob.size;
+          const total=Object.values(entries).reduce((sum,size)=>sum+size,0)-(entries[hash]??0)+bytes.byteLength;
           if(total>maxBytes){
             failure=Error('联机对话的附件存储已达到 128 MiB');
             transaction.abort();
             return;
           }
-          entries[hash]=blob.size;
+          entries[hash]=bytes.byteLength;
           store.put(entries,key);
-          store.put(blob,'attachment:'+roomId+':'+hash);
+          store.put(bytes,'attachment:'+roomId+':'+hash);
         };
         transaction.oncomplete=()=>resolve();
         transaction.onabort=()=>reject(failure||transaction.error||Error('无法保存联机附件'));

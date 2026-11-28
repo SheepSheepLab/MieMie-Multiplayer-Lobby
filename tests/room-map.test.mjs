@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {decodeRoomMap, encodeRoomMap, MAP_CHUNK_SIZE, roomMapAssets, validateMapDescriptor} from '../src/room-map.mjs';
+import {decodeRoomMap, encodeRoomMap, MAP_CHUNK_SIZE, retainLocalScriptData, roomMapAssets, validateMapDescriptor} from '../src/room-map.mjs';
 import {Controller} from '../src/controller.mjs';
+import {Room} from '../src/room.mjs';
+import {createHash} from 'node:crypto';
 import {connectShort} from '../src/short-transport.mjs';
 
 test('完整地图分片可复原中文角色资料，校验拒绝篡改和过大的包', async () => {
@@ -22,6 +24,43 @@ test('完整地图分片可复原中文角色资料，校验拒绝篡改和过�
   assert.deepEqual(roomMapAssets(result), {scripts:['角色脚本'],regexCount:1,enableScripts:true,enableRegexes:true,requiresConsent:true});
   await assert.rejects(decodeRoomMap(descriptor,(data[0]==='A'?'B':'A')+data.slice(1)),/地图校验失败/);
   assert.throws(()=>validateMapDescriptor({...descriptor,bytes:17*1024*1024}),/地图大小/);
+});
+
+test('建房和恢复旧存档时排除随卡、随预设脚本变量，更新保留来宾本地变量',async()=>{
+  const room=Room.create({name:'房主'},'host','房间');
+  const script={id:'fixture',content:'window.fixture=true;',data:{secret:'FAKE_HOST_VALUE'},export_with:{data:true}};
+  const extensions={tavern_helper:{scripts:[{type:'folder',scripts:[script]}],variables:{test:'FAKE_HOST_SCOPE'}},
+    TavernHelper_characterScriptVariables:{value:'FAKE_HOST_LEGACY'}};
+  const original={schema:1,roomId:room.state.id,avatar:'',card:{data:{name:'卡',extensions}},
+    books:[],links:{primary:null,additional:[],chat:null},
+    preset:{name:'测试预设',data:{settings:{},prompts:[],prompts_unused:[],extensions:{tavern_helper:{scripts:[script]}}}}};
+  const wire=await encodeRoomMap(original);
+  const clean=await decodeRoomMap(wire.descriptor,wire.data);
+  assert.doesNotMatch(JSON.stringify(clean),/FAKE_HOST_/);
+  assert.equal(clean.card.data.extensions.tavern_helper.scripts[0].scripts[0].content,script.content);
+  assert.match(JSON.stringify(original),/FAKE_HOST_VALUE/);
+  const guest={tavern_helper:{scripts:[{...script,data:{guest:'FAKE_GUEST_VALUE'}}],variables:{scope:'guest'}}};
+  const retained=retainLocalScriptData(clean.card.data.extensions,guest);
+  assert.match(JSON.stringify(retained),/FAKE_GUEST_VALUE/);
+  assert.doesNotMatch(JSON.stringify(retained),/FAKE_HOST_/);
+
+  const bytes=Buffer.from(JSON.stringify(original));
+  const legacy={data:bytes.toString('base64'),descriptor:{hash:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length}};
+  room.state.mapDescriptor=legacy.descriptor;
+  let saved=JSON.stringify({state:room.state,key:{peerId:'mock'},protocol:'short'});
+  const records=new Map([['host:'+room.state.id,legacy]]);
+  const mapStore={get:async key=>records.get(key),put:async (key,value)=>records.set(key,value),remove:async key=>records.delete(key)};
+  const storage={getItem:()=>saved,setItem:(_key,value)=>{saved=value;}};
+  const controller=new Controller(storage,{mapStore,cancel(){}},()=>{},{openPeer:async()=>{
+   assert.ok(records.has('host:'+room.state.id+':'+wire.descriptor.hash));
+   return Object.assign(new EventEmitter(),{destroy(){}});
+  }});
+  try{
+   await controller.host(null,null,true);
+   assert.equal(controller.mapWire.descriptor.hash,wire.descriptor.hash);
+   assert.equal(JSON.parse(saved).state.mapDescriptor.hash,wire.descriptor.hash);
+   assert.equal(records.has('host:'+room.state.id),false);
+  }finally{controller.close();}
 });
 
 function mapTransfer(descriptor) {

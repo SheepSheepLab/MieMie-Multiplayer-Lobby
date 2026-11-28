@@ -9,3 +9,8 @@ export const PRODUCT_IDENTITY = Object.freeze({
   packageName: 'miemie-multiplayer-lobby',
   artifactPrefix: 'MieMie-Multiplayer-Lobby',
 });
+
+export function isProductVersion(version) {
+  return typeof version === 'string' && version === version.trim()
+    && /^(0|[1-9]\d*)\.[0-9]\.[0-9]$/.test(version);
+}

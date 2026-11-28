@@ -1,34 +1,8 @@
-import {createRoomMapStore,decodeRoomMap,encodeRoomMap,fromBase64,resourceHash,roomMapAssets,toBase64} from './room-map.mjs';
-
-function exportedScripts(items) {
-  return Array.isArray(items) ? items.map(script => {
-    if (Array.isArray(script?.scripts)) return {...script,scripts:exportedScripts(script.scripts)};
-    if (typeof script?.content !== 'string') return script;
-    const copy = {...script};
-    if (!script.export_with?.data) copy.data = {};
-    if (!script.export_with?.button && script.button) copy.button = {...script.button,buttons:[]};
-    return copy;
-  }) : [];
-}
-
-function sharePreset(preset) {
-  const extensions = preset.extensions ?? {};
-  return {settings:preset.settings,prompts:preset.prompts,prompts_unused:preset.prompts_unused,
-    extensions:{
-      regex_scripts:extensions.regex_scripts ?? [],
-      ...(extensions.tavern_helper?.scripts ? {tavern_helper:{scripts:exportedScripts(extensions.tavern_helper.scripts)}} : {}),
-    }};
-}
+import {createRoomMapStore,decodeRoomMap,encodeRoomMap,fromBase64,resourceHash,roomMapAssets,toBase64,shareCard,sharePreset,retainLocalScriptData} from './room-map.mjs';
 
 function bookContent(book) {
   const {miemie_lobby_map,miemie_lobby_room,...data} = book;
   return data;
-}
-function shareCard(card) {
-  const extensions = card.data.extensions;
-  if (extensions?.tavern_helper?.scripts) extensions.tavern_helper.scripts = exportedScripts(extensions.tavern_helper.scripts);
-  if (extensions?.TavernHelper_scripts) extensions.TavernHelper_scripts = exportedScripts(extensions.TavernHelper_scripts);
-  return card;
 }
 
 export function createTavernMapAdapter(host, context, helper) {
@@ -37,7 +11,7 @@ export function createTavernMapAdapter(host, context, helper) {
 
   async function request(path, payload) {
     const headers = {...context().getRequestHeaders()};
-    const multipart = payload instanceof FormData;
+    const multipart = payload instanceof host.FormData;
     if (multipart) delete headers['Content-Type'];
     const response = await host.fetch(path, {
       method:'POST',headers,body:multipart ? payload : JSON.stringify(payload),
@@ -135,22 +109,27 @@ export function createTavernMapAdapter(host, context, helper) {
     throw Error('已有同名世界书，无法安全更新「'+book.name+'」');
   }
 
-  async function installPreset(preset, roomId, check) {
+  async function installPreset(preset, roomId, check, previous) {
     if (!preset) return null;
     if (!helper.getPreset || !helper.getPresetNames || !helper.createOrReplacePreset) throw Error('当前酒馆助手无法导入联机预设');
-    const hash = await resourceHash(preset.data);
+    const normalized = sharePreset(preset.data);
+    const hash = await resourceHash(normalized);
     const names = helper.getPresetNames();
     const alias = preset.name + ' · 联机 ' + roomId.slice(0,8);
     for (const name of [preset.name,alias]) {
       const key = 'preset:'+name;
       if (name==='in_use') continue;
-      if (names.includes(name)) {
-        if (await resourceHash(sharePreset(helper.getPreset(name)))===hash) return name;
-        if (await store.get(key)!==roomId) continue;
-      }
+      const owned = await store.get(key)===roomId;
+      const local = names.includes(name) ? helper.getPreset(name) : null;
+      if (local && await resourceHash(sharePreset(local))===hash
+        && (!owned || previous?.presetName!==name || previous?.localScriptData)) return name;
+      if (local && !owned) continue;
       check();
+      const shared=structuredClone(normalized);
+      if(local&&previous?.localScriptData&&previous.presetName===name)
+        shared.extensions=retainLocalScriptData(shared.extensions,local.extensions);
       await store.put(key,roomId);
-      await helper.createOrReplacePreset(name,sharePreset(preset.data));
+      await helper.createOrReplacePreset(name,shared);
       return name;
     }
     throw Error('已有同名预设，无法安全更新「'+preset.name+'」');
@@ -234,12 +213,22 @@ export function createTavernMapAdapter(host, context, helper) {
   async function editCard(avatar, existing, card) {
     const data = card.data, extensions = data.extensions;
     const depth = extensions.depth_prompt ?? {};
-    await request('/api/characters/edit',{
+    // TT requires the same multipart format as the native character editor.
+    const form = new host.FormData();
+    const fields = {
       ...data,ch_name:data.name,avatar_url:avatar,chat:existing.chat,create_date:existing.create_date,
       json_data:JSON.stringify(card),world:extensions.world,fav:String(existing.fav === true || existing.fav === 'true'),
       depth_prompt_prompt:depth.prompt,depth_prompt_depth:depth.depth,depth_prompt_role:depth.role,
       talkativeness:extensions.talkativeness,
-    });
+    };
+    for (const [name,value] of Object.entries(fields)) {
+      if (Array.isArray(value)) {
+        for (const item of value) form.append(name === 'alternate_greetings' ? name : name+'[]',item);
+      } else if (value != null && typeof value !== 'object') {
+        form.set(name,String(value));
+      }
+    }
+    await request('/api/characters/edit',form);
   }
 
   async function installRoomMap(map, hash, isCurrent, linked) {
@@ -262,29 +251,33 @@ export function createTavernMapAdapter(host, context, helper) {
 
     const bookNames = new Map();
     for (const book of map.books) bookNames.set(book.name,await installBook(book,map.roomId,check));
-    const presetName = await installPreset(map.preset,map.roomId,check);
-    const card = structuredClone(map.card);
+    const presetName = await installPreset(map.preset,map.roomId,check,cached);
+    const sharedCard=shareCard(map.card),card=structuredClone(sharedCard);
+    const localCard=existing?await readCard(avatar):null;
+    if(localCard&&cached?.localScriptData){
+      card.data.extensions=retainLocalScriptData(card.data.extensions??{},localCard.data.extensions);
+    }
     card.data.extensions = {...card.data.extensions,world:bookNames.get(map.links.primary) || '',miemie_lobby_map:hash};
-    const sourceCardHash = await resourceHash({card:map.card,world:card.data.extensions.world});
+    const sourceCardHash = await resourceHash({card:sharedCard,world:card.data.extensions.world});
     const sourceAvatarHash = await resourceHash(map.avatar);
     const refreshCard = !existing || cached?.sourceCardHash!==sourceCardHash
-      || await resourceHash(await readCard(avatar))!==cached.cardHash;
+      || await resourceHash(shareCard(localCard))!==cached.cardHash;
     const refreshAvatar = !existing || cached?.sourceAvatarHash!==sourceAvatarHash
       || await resourceHash(await readAvatar(avatar))!==cached.avatarHash;
     check();
     if (!existing) {
-      const upload = new FormData();
+      const upload = new host.FormData();
       upload.set('file_type','json');
       upload.set('preserved_name',avatar);
-      upload.set('avatar',new Blob([JSON.stringify(card)],{type:'application/json'}),prefix + '.json');
+      upload.set('avatar',new host.Blob([JSON.stringify(card)],{type:'application/json'}),prefix + '.json');
       const result = await (await request('/api/characters/import',upload)).json();
       if (result.file_name !== prefix && result.file_name !== avatar) throw Error('酒馆未按联机编号导入角色卡');
     } else if (refreshCard) await editCard(avatar,existing,card);
     check();
     if (refreshAvatar) {
-      const image = new FormData();
+      const image = new host.FormData();
       image.set('avatar_url',avatar);
-      image.set('avatar',new Blob([fromBase64(map.avatar)],{type:'image/png'}),avatar);
+      image.set('avatar',new host.Blob([fromBase64(map.avatar)],{type:'image/png'}),avatar);
       await request('/api/characters/edit-avatar',image);
     }
 
@@ -294,7 +287,22 @@ export function createTavernMapAdapter(host, context, helper) {
     if (index < 0) throw Error('找不到刚同步的角色卡');
     if (String(context().characterId)!==String(index)) await c.selectCharacterById(index);
     check();
-    if (context().getCurrentChatId() !== localChat) await context().openCharacterChat(localChat);
+    if (context().getCurrentChatId() !== localChat) {
+      // TT opens only persisted chats. Keep the existing room chat and its history on refresh.
+      const chats = await (await request('/api/characters/chats',{avatar_url:avatar,simple:true})).json();
+      check();
+      if (!Object.values(chats ?? {}).some(chat=>chat?.file_id===localChat || chat?.file_name===localChat+'.jsonl')) {
+        const active = context();
+        if (active.characters[active.characterId]?.avatar !== avatar) throw Error('联机角色已切换，请重新同步地图');
+        const opening = active.chat[0];
+        const header = {user_name:'unused',character_name:'unused',chat_metadata:{integrity:crypto.randomUUID()}};
+        const messages = opening && !opening.is_user && !opening.is_system && !opening.extra?.miemie_lobby_result
+          ? [header,structuredClone(opening)] : [header];
+        await request('/api/chats/save',{avatar_url:avatar,file_name:localChat,ch_name:card.data.name,chat:messages});
+        check();
+      }
+      await context().openCharacterChat(localChat);
+    }
     check();
     if (context().getCurrentChatId() !== localChat ||
         context().characters[context().characterId]?.avatar !== avatar) throw Error('无法打开联机角色的聊天');
@@ -312,7 +320,7 @@ export function createTavernMapAdapter(host, context, helper) {
     if (presetName) openMapPreset(binding,true);
     else releaseMapPreset();
     await store.put(cacheKey,{
-      hash,sourceCardHash,sourceAvatarHash,cardHash:await resourceHash(await readCard(avatar)),avatarHash:await resourceHash(await readAvatar(avatar)),
+      hash,sourceCardHash,sourceAvatarHash,localScriptData:true,cardHash:await resourceHash(shareCard(await readCard(avatar))),avatarHash:await resourceHash(await readAvatar(avatar)),
       books:await Promise.all(map.books.map(async book => ({name:bookNames.get(book.name),hash:await resourceHash(book.data)}))),
       presetName,presetHash:presetName?await resourceHash(sharePreset(helper.getPreset(presetName))):null,
       links:{primary,additional:extra,chat:chatBook},binding,
@@ -327,7 +335,8 @@ export function createTavernMapAdapter(host, context, helper) {
     const c = context(), ref = linked?.chatRef ?? saved.binding.chatRef;
     const avatar = ref.avatar;
     try {
-      if (await resourceHash(await readCard(avatar))!==saved.cardHash ||
+      const card=await readCard(avatar);
+      if (await resourceHash(saved.localScriptData?shareCard(card):card)!==saved.cardHash ||
           await resourceHash(await readAvatar(avatar))!==saved.avatarHash) return null;
       for (const book of saved.books) {
         if (await resourceHash(bookContent(await readBook(book.name)))!==book.hash) return null;

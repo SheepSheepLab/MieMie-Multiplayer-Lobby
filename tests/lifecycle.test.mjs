@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {Controller} from '../src/controller.mjs';
+import {Room} from '../src/room.mjs';
 import {openPeer,identity} from '../src/transport.mjs';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const storage=()=>{const map=new Map();return {getItem:k=>map.get(k)||null,setItem:(k,v)=>map.set(k,v)};};
@@ -23,6 +24,46 @@ test('openPeer removes startup handlers after opening so later recoverable error
  let p;class Peer extends FakePeer {constructor(){super();p=this;}}
  const opening=openPeer('test',{},0,Peer);p.emit('open');assert.equal(await opening,p);assert.equal(p.listenerCount('open'),0);assert.equal(p.listenerCount('error'),0);
  p.on('error',()=>{});p.emit('error',{type:'peer-unavailable'});assert.equal(p.destroyed,undefined);
+});
+
+test('全员准备倒计时可以取消、重启、提前开始，并只启动一次',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});
+ for(const manual of [false,true]){
+  let captures=0;
+  const room=Room.create({name:'房主'},'host','房间');
+  const guest=room.join({name:'来宾'},'guest');
+  const controller=new Controller(storage(),{cancel(){},capture(){captures++;return {binding:'0:bound',history:[]};}});
+  Object.assign(controller,{mode:'host',connected:true,closed:false,room,myId:room.state.players[0].id});
+  try{
+   controller.broadcast();assert.equal(controller.view.startAt,null);
+   controller.send('ready',{ready:true},guest);assert.equal(controller.view.startAt,null);
+   room.ready(guest,true);controller.broadcast();assert.equal(controller.view.startInMs,15000);
+   t.mock.timers.tick(7000);
+   controller.setActionMode('mixed');
+   assert.equal(controller.view.startInMs,15000);
+   assert.equal(room.player(guest).ready,true);
+   room.ready(guest,false);controller.broadcast();assert.equal(controller.view.startAt,null);
+   t.mock.timers.tick(15000);assert.equal(captures,0);
+   room.ready(guest,true);controller.broadcast();
+   t.mock.timers.tick(14999);assert.equal(captures,0);
+   if(manual)await controller.start();else t.mock.timers.tick(1);
+   assert.equal(room.state.phase,'host-action');assert.equal(controller.view.startAt,null);
+   t.mock.timers.tick(15000);assert.equal(captures,1);
+  }finally{controller.close();}
+ }
+});
+
+test('两种隐藏行动在发件端编码，待重发队列也只有编码',()=>{
+ for(const mode of ['hidden','mixed']){
+  const controller=new Controller(storage(),{}),sent=[];
+  Object.assign(controller,{mode:'guest',connected:true,view:{round:1,actionVisibility:mode,encodeHiddenActions:true},
+   connection:{open:true,send:message=>sent.push(message)}});
+  controller.send('action',{content:mode==='hidden'?'待发秘密':'公开~~待发秘密~~结束'});
+  const snapshot=JSON.stringify([sent,[...controller.requests.values()]]);
+  assert.ok(snapshot.includes(Buffer.from('待发秘密').toString('base64')));
+  assert.doesNotMatch(snapshot,/待发秘密/);
+  assert.deepEqual(sent[0].segments.map(part=>part.text),mode==='hidden'?[undefined]:['公开',undefined,'结束']);
+ }
 });
 
 test('switching away during generation cancels and ignores a late reply; the original chat can retry',async()=>{

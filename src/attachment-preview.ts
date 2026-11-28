@@ -1,13 +1,18 @@
+import {closeLobbyModal,showLobbyModal} from './presentation/lobby-modal';
+import {createDialogMotion} from './presentation/dialog-motion';
+
 export function createAttachmentPreview(doc: Document) {
   const dialog = doc.createElement('dialog');
   dialog.className = 'mm-lobby mm-attachment-preview';
   dialog.setAttribute('aria-labelledby', 'mm-attachment-name');
   const panel = doc.createElement('section');
+  panel.className = 'mm-attachment-card';
   const title = doc.createElement('h2');
   title.id = 'mm-attachment-name';
   const label = doc.createElement('p');
   const content = doc.createElement('div');
   const actions = doc.createElement('footer');
+  actions.className = 'mm-attachment-actions';
   const download = doc.createElement('a');
   download.textContent = '下载附件';
   const done = doc.createElement('button');
@@ -17,14 +22,17 @@ export function createAttachmentPreview(doc: Document) {
   panel.append(title,label,content,actions);
   dialog.append(panel);
   doc.body.append(dialog);
+  const motion = createDialogMotion(dialog);
 
   function close() {
-    if (dialog.open) dialog.close();
+    motion.reset();
+    if (dialog.open) closeLobbyModal(dialog);
     content.replaceChildren();
     download.removeAttribute('href');
   }
 
-  done.addEventListener('click',close);
+  done.addEventListener('click',()=>motion.exit(close));
+  dialog.addEventListener('cancel',event=>{event.preventDefault();motion.exit(close);});
   dialog.addEventListener('close',()=>{if(!dialog.open)close();});
   return {
     open(path: string,type: string,url: string) {
@@ -43,7 +51,8 @@ export function createAttachmentPreview(doc: Document) {
       content.replaceChildren(media);
       download.href = url;
       download.download = name;
-      if (!dialog.open) dialog.showModal();
+      if (!dialog.open) showLobbyModal(dialog);
+      motion.enter();
       done.focus({preventScroll:true});
     },
     close,

@@ -18,7 +18,7 @@ const harness = await build({entryPoints: ['tests/browser-entry.mjs'], bundle: t
 const server = createServer((req, res) => {
   const script = {'/hub.js': hubScript, '/lobby.js': lobbyScript, '/guest.js': harness.outputFiles[0].contents}[req.url];
   res.setHeader('Content-Type', script ? 'text/javascript' : 'text/html');
-  res.end(script || '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><body></body>');
+  res.end(script || '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><body><div id="send_form"><textarea id="send_textarea"></textarea></div></body>');
 });
 let signalServer, browser;
 try {
@@ -114,22 +114,17 @@ try {
   await panel.screenshot({path: output + '/lobby.png'});
   await panel.locator('[data-act="settings"]').click();
   await host.keyboard.press('Escape');
-  assert.equal(await panel.locator('.mm-settings-layer').isHidden(), true);
+  await panel.locator('.mm-settings-layer').waitFor({state:'hidden'});
   assert.equal(await panel.isVisible(), true);
 
-  await panel.locator('[data-act="open:chat"]').click();
-  await panel.getByRole('region', {name: '队伍聊天室'}).waitFor();
-  assert.equal(await panel.locator('header h2').innerText(), productName + ' ' + lobbyVersion);
-  await panel.locator('[data-field="chat"]').fill('跨入口保留聊天草稿');
-  await host.keyboard.press('Escape');
-  await panel.locator('[data-act="open:chat"]').waitFor();
+  assert.equal(await panel.locator('[data-act="open:chat"],[data-act="open:action"]').count(),0);
   await host.keyboard.press('Escape');
   await panel.waitFor({state: 'hidden'});
   await host.keyboard.press('Escape');
   await native.waitFor();
   await host.locator('[data-lobby-tool="chat"]').click();
   const chatWindow = host.locator('.mm-chat-window');
-  assert.equal(await chatWindow.locator('[data-field="chat"]').inputValue(), '跨入口保留聊天草稿');
+  await chatWindow.locator('[data-field="chat"]').fill('保留聊天草稿');
   await chatWindow.locator('[data-tool-back]').click();
   await chatWindow.waitFor({state: 'hidden'});
   await native.click();
@@ -148,13 +143,18 @@ try {
   await openFromHub(host);
   await panel.locator('[data-act="start"]:enabled').click();
   await host.getByRole('button', {name: '踏入故事'}).click();
-  await panel.locator('[data-field="action"]').fill('在 Hub 内提交房主行动');
-  await panel.locator('[data-act="action"]').click();
+  const inline=host.locator('.mm-inline-action');
+  await panel.waitFor({state:'hidden'});
+  await host.keyboard.press('Escape');
+  const turnDetails=inline.locator('.mm-inline-round');
+  if(!await turnDetails.evaluate(node=>node.open))await turnDetails.locator('> summary').click();
+  await inline.locator('[data-field="action"]').fill('从 Hub 进房并在联机输入框提交行动');
+  await inline.locator('[data-act="action"]').click();
   await guest.waitForFunction(() => c.view?.phase === 'actions');
   await guest.evaluate(() => c.send('action', {content: '协助调查'}));
-  await panel.locator('[data-act="generate"]').click();
+  await inline.locator('[data-act="generate"]').click();
   assert.deepEqual(await host.evaluate(() => testHooks()), [1, 2]);
-  await panel.screenshot({path: output + '/action.png'});
+  await inline.screenshot({path: output + '/action.png'});
 
   // A Hub-only reload preserves the same connection and active generation.
   await unloadScript(hub);
@@ -182,6 +182,7 @@ try {
   await host.waitForFunction(id => window.__MieMieHub?.extensions.get(id)?.state === 'disabled', hubId);
   assert.equal((await host.evaluate(id => window.__MieMieHub.extensions.enable(id), hubId)).ok, true);
   await openFromHub(host);
+  await panel.locator('[data-act="entry:create"]').click();
   await panel.locator('[data-act="host"]').waitFor();
   await unloadScript(lobby);
   // Helper may begin loading the replacement before the prior registration has released.
@@ -201,7 +202,7 @@ try {
   const bounds = await hubFirst.locator('.mm-main').boundingBox();
   assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 391);
   assert.deepEqual(errors, []);
-  console.log('PASS ' + engine.name() + ' Hub Runtime: both load orders, honeycomb + optional native, one panel, drafts, real WebRTC room, in-panel action, Hub reload, disable and source cleanup');
+  console.log('PASS ' + engine.name() + ' Hub Runtime: both load orders, honeycomb + optional native, one panel, drafts, real WebRTC room, linked composer action, Hub reload, disable and source cleanup');
 } finally {
   await browser?.close();
   server.close();

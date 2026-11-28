@@ -4,9 +4,14 @@
 // See LICENSE for terms; distributed without warranty.
 
 export type IconName =
-  'sheep' | 'close' | 'edit' | 'copy' | 'unlock' | 'link' | 'trash' | 'plus' | 'import' | 'export' | 'more' | 'back' | 'refresh' | 'save' | 'default' | 'settings' | 'chevron' | 'check' | 'migration' | 'tools' | 'transfer' | 'insert-top' | 'insert-bottom' | 'transfer-all' | 'transfer-text' | 'view';
+  'sheep' | 'close' | 'edit' | 'copy' | 'unlock' | 'link' | 'trash' | 'plus' | 'import' | 'export' | 'more' | 'back' | 'refresh' | 'save' | 'default' | 'settings' | 'chevron' | 'check' | 'migration' | 'tools' | 'transfer' | 'insert-top' | 'insert-bottom' | 'transfer-all' | 'transfer-text' | 'view' | 'vision' | 'shadow' | 'split-vision' | 'script-sync' | 'identity';
 
 const paths: Record<Exclude<IconName, 'sheep'>, string[]> = {
+  vision: ['M2.5 12 6 8.5 12 6l6 2.5 3.5 3.5L18 15.5 12 18l-6-2.5Z', 'm12 9 2.5 3-2.5 3-2.5-3ZM12 2v2m0 16v2'],
+  shadow: ['M19 6a8 8 0 1 0-.5 11.5A7.5 7.5 0 0 1 19 6Z', 'm16 9 2 2 2-2-2-2Zm4 4h2'],
+  'split-vision': ['M12 2.5 21.5 12 12 21.5 2.5 12Z', 'M12 5v14m-6-7 3-2m6 4 3-2'],
+  'script-sync': ['M5 3.5h10l4 4v4m-4-8v4h4M5 3.5v17h8M8 8h3m-3 4h5', 'M15 16a4 4 0 0 1 6-1l1 1m0-3v3h-3m3 3a4 4 0 0 1-6 1l-1-1m0 3v-3h3'],
+  identity: ['M12 3 21 9v6l-9 6-9-6V9Z', 'M12 8a2.25 2.25 0 1 0 0 4.5A2.25 2.25 0 0 0 12 8Zm-4 8v-1l4-1.6 4 1.6v1'],
   view: ['M3 3h12l6 6v12H3zM15 3v6h6M7 12h10M7 16h8'],
   migration: ['M8 4H3v16h5M16 4h5v16h-5', 'M7 12h10m-4-4 4 4-4 4'],
   tools: ['M3 8h18v12H3zM8 8V4h8v4M3 13h18M10 13v2h4v-2'],

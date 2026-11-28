@@ -1,9 +1,13 @@
 import { validatePlayers, splitReply } from './context.mjs';
+import { maskActionSegments, migratePrivateAction, privateActionMode, validateActionSegments } from './action-segments.mjs';
+import {captureMoneyBaseline,carryMoneyToBranch,commitMoneyStatus} from './games/rp-money.mjs';
 export const uuid = () => crypto.randomUUID();
+const actionModes=['public','hidden','mixed'];
 export function text(value, max, label) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(`${label}为空或过长`);
   return value.trim();
 }
+export const chatMessageText = value => text(value,3000,'聊天消息');
 export function persona(value) {
   const description = value?.description ?? '';
   if (typeof description !== 'string' || description.length > 16000) throw Error('角色描述无效或过长');
@@ -40,12 +44,19 @@ export class Room {
       if(reroll)state.frozen=null;
       state.error = reroll?'房主刷新中断了重 Roll，已保留原回复':'房主刷新中断了生成，可重试本轮';
     }
+    if (privateActionMode(state.actionVisibility)) {
+      state.actions=state.actions.map(migratePrivateAction);
+      if (state.frozen) state.frozen.actions=state.frozen.actions.map(migratePrivateAction);
+      for (const result of state.results) result.actions=result.actions.map(migratePrivateAction);
+    }
+    delete state.encodeHiddenActions;
+    delete state.moneyBaseline;
     state.vote=null;state.operation=null;state.generationKind=null;
     state.revision++;
     return room;
   }
   static create(profile, token, title, actionVisibility = 'public', scene) {
-    if(!['public','hidden'].includes(actionVisibility)) throw new Error('行动模式无效');
+    if(!actionModes.includes(actionVisibility)) throw new Error('行动模式无效');
     return new Room({ actionVisibility, scene: publicScene(scene), id: uuid(), title: text(title,80,'房间名称'), revision: 0, phase: 'lobby', round: 1,
       players: [{...persona(profile), id: uuid(), seat: 0, token, online: true, ready: true}, null, null, null],
       lockedSeats:[false,false,false,false],revokedTokens:[],chat: [], chatEpoch: 0, actions: [], results: [], members: [], frozen: null, error: '', binding: null, baseHistory: [] });
@@ -53,6 +64,12 @@ export class Room {
   change(fn) {
     const before = structuredClone(this.state);
     try { const result = fn(this.state); this.state.revision++; this.save(this.state); return result; }
+    catch (error) { this.state = before; throw error; }
+  }
+  replaceGameTable(table) {
+    const before = this.state;
+    this.state = {...before, gameTable: table, revision: before.revision + 1};
+    try { this.save(this.state); }
     catch (error) { this.state = before; throw error; }
   }
   player(id) { const p = this.state.players.find(p => p?.id === id); if (!p) throw new Error('角色不在房间中'); return p; }
@@ -63,6 +80,7 @@ export class Room {
     if (this.state.phase === 'ended') throw new Error('房间已经结束');
     if(this.state.revokedTokens?.includes(token))throw new Error('该入房凭据已被房主移除');
     const found = this.state.players.find(p => p?.token === token);
+    if (found && this.state.lockedSeats?.[found.seat]) throw Error('原席位已由房主锁定');
     if (found) return this.change(() => {
       if (this.state.phase === 'lobby' && !found.online) found.ready = false;
       found.online = true;
@@ -95,14 +113,16 @@ export class Room {
   takeover(seat, token) {
     if(this.state.revokedTokens?.includes(token))throw new Error('该入房凭据已被房主移除');
     const old=this.state.players[seat];
-    if (!old || seat===0 || old.online || this.state.phase==='lobby' || this.state.phase==='generating' || this.state.phase==='ended') throw new Error('当前不能接管这个角色');
-    return this.change(() => { old.token=token; old.online=true; return old.id; });
+    if (!old || seat===0 || old.online || this.state.lockedSeats?.[seat] || this.state.phase==='lobby' || this.state.phase==='generating' || this.state.phase==='ended') throw new Error('当前不能接管这个角色');
+    return this.change(() => { old.token=token;old.actionOwner=uuid();old.online=true;return old.id; });
   }
   lock(seat, locked) {
-    if(this.state.phase!=='lobby')throw new Error('开局后席位固定，不能锁位');
-    if(![1,2,3].includes(seat)||this.state.players[seat])throw new Error('只能锁定空的队友席位');
+    if(this.state.phase==='ended')throw Error('房间已经结束');
+    const player=this.state.players[seat];
+    if(![1,2,3].includes(seat)||player&&(this.state.phase==='lobby'||player.online))
+      throw Error('只能锁定空位或开局后的离线席位');
     const seats=[...(this.state.lockedSeats||[false,false,false,false])];seats[seat]=!!locked;
-    if(seats.filter(x=>!x).length<2)throw new Error('至少保留两个可用席位');
+    if(this.state.phase==='lobby'&&seats.filter(x=>!x).length<2)throw new Error('至少保留两个可用席位');
     this.change(s=>{s.lockedSeats=seats;});
   }
   kick(seat) {
@@ -124,6 +144,22 @@ export class Room {
     if (this.state.phase!=='lobby') throw new Error('已开始的角色不能修改准备状态');
     this.change(() => { this.player(id).ready=ready===true; });
   }
+  changePersona(id, profile) {
+    if(this.state.phase!=='lobby')throw Error('开局后本局身份已锁定');
+    const player=this.player(id), next=persona(profile);
+    if(player.name===next.name&&player.description===next.description)return;
+    this.change(()=>Object.assign(player,next,{ready:false}));
+  }
+  setActionMode(visibility) {
+    if(this.state.phase!=='lobby')throw Error('开局后行动可见性已锁定');
+    if(!actionModes.includes(visibility))throw Error('行动模式无效');
+    if(this.state.actionVisibility===visibility)return;
+    this.change(state=>{state.actionVisibility=visibility;});
+  }
+  canStart() {
+    const players=this.state.players.filter(Boolean);
+    return this.state.phase==='lobby'&&players.length>=2&&players.every(player=>player.online&&player.ready);
+  }
   start(binding, baseHistory, chatRef) {
     if (this.state.phase!=='lobby') throw new Error('房间已经开始');
     const players=this.state.players.filter(Boolean);
@@ -142,9 +178,12 @@ export class Room {
     }
     if(!['host-action','actions'].includes(s.phase)) throw new Error('当前不能提交行动');
     if(p.seat!==0 && s.phase==='host-action') throw new Error('请等待房主先公布行动');
+    const segments=!skip&&privateActionMode(s.actionVisibility)?validateActionSegments(command.segments,s.actionVisibility):null;
+    const content=skip?'本轮跳过':segments?undefined:text(command.content,12000,'行动');
     return this.change(state=>{
       const action={id:text(command.id,80,'行动编号'),round:s.round,playerId:id,seat:p.seat,name:p.name,
-        content:skip?'本轮跳过':text(command.content,12000,'行动'),skip,order:s.actions.length};
+        skip,order:s.actions.length,
+        ...(segments?{segments,actionOwner:p.actionOwner??p.id}:{content})};
       state.actions.push(action);state.phase='actions';
       if(state.members.every(id=>state.actions.some(a=>a.playerId===id))) {
         state.phase='ready';
@@ -156,7 +195,7 @@ export class Room {
   }
   beginGeneration() {
     if(!['ready','error'].includes(this.state.phase)||!this.state.frozen) throw new Error('本轮尚未收齐行动');
-    return this.change(s=>{s.phase='generating';s.generationKind=null;s.error='';s.attemptId=uuid();return s.attemptId;});
+    return this.change(s=>{s.phase='generating';s.generationKind=null;s.error='';s.attemptId=uuid();s.moneyBaseline=captureMoneyBaseline(s);return s.attemptId;});
   }
   fail(attemptId, error) {
     if(this.state.phase!=='generating'||this.state.attemptId!==attemptId) return;
@@ -164,6 +203,7 @@ export class Room {
       if(s.generationKind==='reroll'){s.phase='host-action';s.frozen=null;s.operation=null;}
       else s.phase='error';
       s.generationKind=null;s.error=String(error).slice(0,500);
+      delete s.moneyBaseline;
     });
   }
   commit(attemptId, raw) {
@@ -174,6 +214,8 @@ export class Room {
       const prior=s.generationKind==='reroll'?s.results.at(-1):null;
       const result={id:prior?.id??uuid(),round:prior?.round??s.round,variant:(prior?.variant??-1)+1,raw,
         story:parsed.story,players:parsed.players,actions:structuredClone(s.frozen.actions)};
+      commitMoneyStatus(s,result,!!prior);
+      delete s.moneyBaseline;
       if(prior){s.results[s.results.length-1]=result;s.operation=null;}
       else{s.results.push(result);s.round++;}
       s.actions=[];s.frozen=null;s.generationKind=null;s.phase='host-action';s.error='';
@@ -220,7 +262,7 @@ export class Room {
         const {token,...player}=this.player(id);
         return structuredClone(player);
       })};
-      state.phase='generating';state.generationKind='reroll';state.attemptId=uuid();return state.attemptId;
+      state.phase='generating';state.generationKind='reroll';state.attemptId=uuid();state.moneyBaseline=captureMoneyBaseline(state);return state.attemptId;
     });
   }
   commitBranch(operation, binding) {
@@ -230,6 +272,7 @@ export class Room {
       state.results=state.results.slice(0,index+1);
       state.round=state.results.at(-1).round+1;
       state.branch={id:operation.id,resultId:operation.resultId,round:state.round-1};
+      carryMoneyToBranch(state);
       Object.assign(state,binding);
       state.operation=null;state.error='';
     });
@@ -243,27 +286,45 @@ export class Room {
     if(this.state.chat.some(m=>m.id===command.id&&m.playerId===id)) return;
     return this.change(s=>{
       const message = {id:text(command.id,80,'消息编号'),playerId:id,name:p.name,seat:p.seat,
-        content:text(command.content,3000,'聊天消息'),time:Date.now()};
+        content:chatMessageText(command.content),time:Date.now()};
       s.chat.push(message);
       s.chat=s.chat.slice(-300);
       return message;
     });
   }
   clearChat() { this.change(s=>{s.chat=[];s.chatEpoch++;}); }
-  end() { this.change(s=>{s.phase='ended';s.chat=[];s.chatEpoch++;s.error='';s.vote=null;s.operation=null;}); }
-  view(id) {
+  end() { this.change(s=>{s.phase='ended';s.chat=[];s.chatEpoch++;s.error='';s.vote=null;s.operation=null;s.gameTable=null;}); }
+  visibleActions(id, actions) {
     const s=this.state;
-    const visibleActions=actions=>structuredClone(actions.map(a=>s.actionVisibility==='hidden'&&a.playerId!==id?{id:a.id,round:a.round,playerId:a.playerId,seat:a.seat,name:a.name,submitted:true}:a));
-    return {lockedSeats:[...(s.lockedSeats||[false,false,false,false])],capacity:(s.lockedSeats||[false,false,false,false]).filter(x=>!x).length,actionVisibility:s.actionVisibility||'public',id:s.id,title:s.title,revision:s.revision,phase:s.phase,round:s.round,error:s.error,chatEpoch:s.chatEpoch,
-      players:s.players.map(p=>p?{id:p.id,seat:p.seat,name:p.name,description:p.description,online:p.online,ready:p.ready}:null),
-      scene:publicScene(s.scene),map:s.mapDescriptor,actions:visibleActions(s.actions),chat:structuredClone(s.chat),members:[...s.members],
-      vote:s.vote&&structuredClone(s.vote),operation:s.operation?.kind??null,branch:s.branch&&structuredClone(s.branch),
-      results:s.results.map(r=>{
-        const status=r.players.find(p=>p.playerId===id)?.status||'';
-        const story=r.displayStory??r.story;
-        return {id:r.id,round:r.round,variant:r.variant??0,displayRevision:r.displayRevision??0,story,
-          actions:visibleActions(r.actions),status,message:status?story+'\n\n'+status:story};
-      })};
+    const viewer=s.players.find(player=>player?.id===id);
+    return structuredClone(actions.map(({actionOwner,content,segments,...summary})=>{
+      const own=summary.playerId===id&&(!segments||actionOwner===(viewer?.actionOwner??viewer?.id??id));
+      if(segments&&own)return {...summary,segments};
+      if(s.actionVisibility==='mixed'&&segments)return {...summary,segments:maskActionSegments(segments)};
+      if(s.actionVisibility==='hidden'&&!own){
+        const {id,round,playerId,seat,name}=summary;
+        return {id,round,playerId,seat,name,submitted:true};
+      }
+      return {...summary,content};
+    }));
   }
-  seats() { return this.state.players.map((p,i)=>p?{seat:p.seat,name:p.name,online:p.online}:this.state.lockedSeats?.[i]?{seat:i,locked:true}:null); }
+  resultViews(id) {
+    return this.state.results.map(r=>{
+      const player=r.players.find(p=>p.playerId===id),status=player?.status||'';
+      const story=r.displayStory??r.story;
+      return {id:r.id,round:r.round,variant:r.variant??0,displayRevision:r.displayRevision??0,story,
+        actions:this.visibleActions(id,r.actions),status,message:status?story+'\n\n'+status:story,
+        ...(player?.moneyRevision?{moneyRevision:player.moneyRevision,moneyBranch:r.moneyBranch,moneyOrigin:player.moneyOrigin}:{})};
+    });
+  }
+  view(id,{chat=true,results=true}={}) {
+    const s=this.state;
+    return {lockedSeats:[...(s.lockedSeats||[false,false,false,false])],capacity:(s.lockedSeats||[false,false,false,false]).filter(x=>!x).length,actionVisibility:s.actionVisibility||'public',encodeHiddenActions:privateActionMode(s.actionVisibility),id:s.id,title:s.title,revision:s.revision,phase:s.phase,round:s.round,error:s.error,chatEpoch:s.chatEpoch,
+      players:s.players.map(p=>p?{id:p.id,seat:p.seat,name:p.name,description:p.description,online:p.online,ready:p.ready}:null),
+      scene:publicScene(s.scene),map:s.mapDescriptor,actions:this.visibleActions(id,s.actions),members:[...s.members],
+      vote:s.vote&&structuredClone(s.vote),operation:s.operation?.kind??null,branch:s.branch&&structuredClone(s.branch),
+      moneyRevision:s.rpMoney?.revision??0,rpCurrency:s.rpMoney?.currency??null,
+      ...(chat?{chat:structuredClone(s.chat)}:{}),...(results?{results:this.resultViews(id)}:{})};
+  }
+  seats() { return this.state.players.map((p,i)=>p?{seat:p.seat,name:p.name,online:p.online,locked:!!this.state.lockedSeats?.[i]}:this.state.lockedSeats?.[i]?{seat:i,locked:true}:null); }
 }

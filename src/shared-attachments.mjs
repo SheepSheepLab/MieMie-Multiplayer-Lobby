@@ -41,24 +41,29 @@ export function validAttachment(entry) {
 const allAttachments = view => (view?.results ?? []).flatMap(result=>result.attachments ?? []);
 const cacheKey = (roomId,hash) => 'attachment:'+roomId+':'+hash;
 
-export function createSharedAttachments({store,view,connection,changed}) {
+export function createSharedAttachments({store,view,connection,changed,entries=allAttachments,
+   validate=validAttachment,prefix='attachment',onReady=()=>{}}) {
   const urls = new Map(), verified = new Set(), failed = new Map(), acknowledged = new Set();
-  const sending = new WeakSet();
+  const sending = new WeakMap();
   let transfer, pumping = false, generation = 0;
   const makeBlob = (parts,type) => new Blob(parts,{type});
 
   async function save(roomId,entry,blob) {
     const key = cacheKey(roomId,entry.hash);
     if (!verified.has(key)) {
-      if(store.saveAttachment)await store.saveAttachment(roomId,entry.hash,blob,MAX_ROOM_ATTACHMENT_BYTES);
-      else await store.put(key,blob);
+      // WebKit can reject a Blob created in the script iframe when writing to the host database.
+      const bytes=await blob.arrayBuffer();
+      if(store.saveAttachment)await store.saveAttachment(roomId,entry.hash,bytes,MAX_ROOM_ATTACHMENT_BYTES);
+      else await store.put(key,bytes);
     }
     verified.add(key);
   }
 
   async function get(roomId,entry) {
     const key = cacheKey(roomId,entry.hash);
-    const blob = await store.get(key);
+    const cached=await store.get(key);
+    const blob=Object.prototype.toString.call(cached)==='[object ArrayBuffer]'
+      ?makeBlob([cached],entry.type):cached;
     if (!blob || blob.size!==entry.bytes) return null;
     if (!verified.has(key)) {
       if (await attachmentHash(blob)!==entry.hash) return null;
@@ -83,7 +88,7 @@ export function createSharedAttachments({store,view,connection,changed}) {
   }
 
   function descriptors(hash) {
-    return allAttachments(view()).filter(entry=>entry.hash===hash && validAttachment(entry));
+    return entries(view()).filter(entry=>entry.hash===hash && validate(entry));
   }
 
   async function sendWindow(conn,roomId,message,current) {
@@ -92,21 +97,34 @@ export function createSharedAttachments({store,view,connection,changed}) {
     if (!entry || !Number.isSafeInteger(first) || first<0 || first%windowSize!==0
         || first*chunkSize>=entry.bytes || typeof message.transferId!=='string'
         || !/^[a-f0-9-]{36}$/i.test(message.transferId)) throw Error('附件请求已过期或格式无效');
-    if(sending.has(conn))return;
-    sending.add(conn);
+    const active=sending.get(conn);
+    if(active){
+      if(active.id!==message.transferId || active.start!==first)
+        active.next={roomId,message,current};
+      return;
+    }
+    const task={id:message.transferId,start:first,next:null};
+    sending.set(conn,task);
+    const needed=()=>current()&&!task.next&&descriptors(entry.hash).length>0;
     try {
       const blob = await get(roomId,entry);
-      if (!current() || !descriptors(entry.hash).length) return;
+      if (!needed()) return;
       if (!blob) {
-        conn.send({type:'attachment-error',hash:entry.hash,transferId:message.transferId});
+        conn.send({type:prefix+'-error',hash:entry.hash,transferId:message.transferId});
         return;
       }
       for (let index=first; index<first+windowSize && index*chunkSize<blob.size; index++) {
         const part = await blob.slice(index*chunkSize,(index+1)*chunkSize).arrayBuffer();
-        if (!current()) return;
-        conn.send({type:'attachment-chunk',hash:entry.hash,transferId:message.transferId,index,data:toBase64(new Uint8Array(part))});
+        if (!needed()) return;
+        conn.send({type:prefix+'-chunk',hash:entry.hash,transferId:message.transferId,index,data:toBase64(new Uint8Array(part))});
       }
-    } finally {sending.delete(conn);}
+    } finally {
+      sending.delete(conn);
+      if(task.next&&task.next.current()){
+        const next=task.next;
+        await sendWindow(conn,next.roomId,next.message,next.current);
+      }
+    }
   }
 
   function stop() {
@@ -123,12 +141,13 @@ export function createSharedAttachments({store,view,connection,changed}) {
   function request(current) {
     clearTimeout(current.timer);
     current.timer = setTimeout(()=>fail(current,'附件同步超时'),idleMs);
-    current.conn.send({type:'attachment-window',hash:current.entry.hash,start:current.parts.length,transferId:current.id});
+    current.conn.send({type:prefix+'-window',hash:current.entry.hash,start:current.parts.length,transferId:current.id});
   }
-  function acknowledge(conn,hash) {
-    if (acknowledged.has(hash)) return;
-    conn.send({type:'attachment-ready',hash});
-    acknowledged.add(hash);
+  function acknowledge(conn,entry,blob) {
+    if (acknowledged.has(entry.hash)) return;
+    conn.send({type:prefix+'-ready',hash:entry.hash});
+    acknowledged.add(entry.hash);
+    onReady(entry,blob);
     changed();
   }
 
@@ -137,15 +156,18 @@ export function createSharedAttachments({store,view,connection,changed}) {
     if (!conn?.open || !roomId) return;
     if (transfer && !descriptors(transfer.entry.hash).length) stop();
     if (transfer || pumping) return;
-    const entry = allAttachments(view()).find(item=>validAttachment(item)&&!acknowledged.has(item.hash)&&!failed.has(item.hash));
+    const entry = entries(view()).find(item=>validate(item)&&!acknowledged.has(item.hash)&&!failed.has(item.hash));
     if (!entry) return;
     pumping = true;
     let again = false;
     try {
       const blob = await get(roomId,entry);
-      if (lease!==generation || conn!==connection() || roomId!==view()?.id || !descriptors(entry.hash).length) return;
+      if (lease!==generation || conn!==connection() || roomId!==view()?.id || !descriptors(entry.hash).length){
+        again=true;
+        return;
+      }
       if (blob) {
-        acknowledge(conn,entry.hash);
+        acknowledge(conn,entry,blob);
         again = true;
       } else {
         const current = transfer = {entry,conn,id:crypto.randomUUID(),roomId,parts:[]};
@@ -167,7 +189,7 @@ export function createSharedAttachments({store,view,connection,changed}) {
     const current = transfer;
     if (!current || message.hash!==current.entry.hash || message.transferId!==current.id) return;
     try {
-      if (message.type==='attachment-error') throw Error('房主端找不到附件');
+      if (message.type===prefix+'-error') throw Error('发送端找不到附件');
       const {entry,parts} = current;
       const index = parts.length;
       const remaining = Math.min(chunkSize,entry.bytes-index*chunkSize);
@@ -184,7 +206,7 @@ export function createSharedAttachments({store,view,connection,changed}) {
         await save(current.roomId,entry,blob);
         if (transfer!==current || current.conn!==connection()) return;
         stop();
-        acknowledge(current.conn,entry.hash);
+        acknowledge(current.conn,entry,blob);
         void pump();
       } else if (parts.length%windowSize===0) {
         request(current);
@@ -223,7 +245,12 @@ export function createSharedAttachments({store,view,connection,changed}) {
   }
 
   return {
-    prepare, save, sendWindow, receive, pump, reset, open,
+    prepare, save, read:get, sendWindow, receive, pump, reset, open,
+    forget(hash){
+      acknowledged.delete(hash);
+      failed.delete(hash);
+      if(view()?.id)verified.delete(cacheKey(view().id,hash));
+    },
     status: hash => acknowledged.has(hash)?'ready':failed.has(hash)?'failed':'pending',
     retry(hash) {failed.delete(hash);void pump();},
   };

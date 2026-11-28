@@ -15,11 +15,13 @@ const returnMotion = {duration:240, easing:'cubic-bezier(.18,.76,.25,1)'};
 let pullSequence = 0;
 export type NativeLauncher = {
   presentation: NativePresentation; getOrigin(): HTMLButtonElement | null;
-  setActive(active: boolean): void; highlight(): void;
+  setActive(active: boolean): void; highlight(): void; moveToCenter(x: number, y: number): void;
   show(panel: HTMLElement, isCurrent?: () => boolean): Promise<boolean>; close(panel: HTMLElement, isCurrent?: () => boolean): Promise<boolean>; release(): void; dispose(): void;
 };
-export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'standalone', appearance = createLauncherAppearance(host), open, requestBack, product = MULTIPLAYER_LOBBY_PRODUCT, dockKey = MULTIPLAYER_LOBBY_DOCK_KEY, defaultRatio = .6, baseSize = 64, onError = () => {} }: {
-  product?: {name:string;launcherName:string}; dockKey?:string; defaultRatio?:number; baseSize?:number;
+export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'standalone', appearance = createLauncherAppearance(host), open, requestBack, product = MULTIPLAYER_LOBBY_PRODUCT, dockKey = MULTIPLAYER_LOBBY_DOCK_KEY, defaultRatio = .6, baseSize = 64, freeMove = false, canReposition = () => true, panelPosition, onError = () => {} }: {
+  product?: {name:string;launcherName:string}; dockKey?:string; defaultRatio?:number; baseSize?:number; freeMove?:boolean;
+  panelPosition?:()=>{left:number;top:number}|undefined;
+  canReposition?:()=>boolean;
   host: Window; icon: string; mode?: 'standalone' | 'native'; appearance?: LauncherAppearance; open: () => unknown;
   requestBack?: () => unknown; onError?: (error: unknown) => void;
 }): NativeLauncher {
@@ -59,7 +61,8 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
     pullArt.gradient.setAttribute('x1', direction === 1 ? '0%' : '100%');
     pullArt.gradient.setAttribute('x2', direction === 1 ? '100%' : '0%');
   }
-  let dock: { side:'left' | 'right'; ratio:number } = { side:'right', ratio:defaultRatio };
+  let dock: { side:'left' | 'right'; ratio:number; horizontal?:number } = { side:'right', ratio:defaultRatio };
+  const isTucked = () => !freeMove && appearance.get().tucked;
   type Drag = {
     id: number; x: number; y: number; left: number; top: number; bounds: NativeBounds;
     mode: 'direct' | 'hold' | 'pull' | 'grabbed'; moved: boolean; leftNow: number; topNow: number;
@@ -71,7 +74,7 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   let pending: { opening:boolean; task:Promise<boolean> } | null = null, activePanel:HTMLElement | null = null, followFrame = 0;
   const raf = host.requestAnimationFrame?.bind(host) || ((fn:FrameRequestCallback) => host.setTimeout(fn,16));
   const caf = host.cancelAnimationFrame?.bind(host) || host.clearTimeout.bind(host);
-  const presentation = createNativeFloatingPresentation(host,orb,bounds);
+  const presentation = createNativeFloatingPresentation(host,orb,bounds,panelPosition,freeMove);
   let epoch=0,ownedPanel:HTMLElement|null=null,savedStyles:[string,string,string][]=[];
   const ownedFields=['position','left','top','right','bottom','transform','width','height','max-height','transform-origin'];
   function retain(panel:HTMLElement){if(ownedPanel===panel)return;ownedPanel=panel;savedStyles=ownedFields.map(k=>[k,panel.style.getPropertyValue?.(k)||'',panel.style.getPropertyPriority?.(k)||'']);}
@@ -83,7 +86,10 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   }
   try {
     const value = JSON.parse(host.localStorage.getItem(dockKey) || 'null');
-    if (['left','right'].includes(value?.side) && Number.isFinite(value.ratio)) dock = { side:value.side, ratio:Math.max(0,Math.min(1,value.ratio)) };
+    if (['left','right'].includes(value?.side) && Number.isFinite(value.ratio)) {
+      dock = { side:value.side, ratio:clamp(value.ratio,0,1) };
+      if (freeMove && Number.isFinite(value.horizontal)) dock.horizontal = clamp(value.horizontal,0,1);
+    }
   } catch { /* Storage may be unavailable; Dock remains page-local. */ }
   function viewport() {
     const v = host.visualViewport;
@@ -98,11 +104,17 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   }
   function dockPosition(b: NativeBounds, tucked: boolean) {
     const v = viewport(), leftSide = dock.side === 'left';
-    const left = tucked ? v.left + (leftSide ? 0 : v.width) - b.size / 2 : leftSide ? b.left : b.right;
+    const left = freeMove && dock.horizontal !== undefined ? b.left+dock.horizontal*(b.right-b.left)
+      : tucked ? v.left+(leftSide?0:v.width)-b.size/2 : leftSide?b.left:b.right;
     return {left, top:b.top+dock.ratio*(b.bottom-b.top)};
   }
+  function saveDock(left: number, top: number, b: NativeBounds, view = viewport()) {
+    dock = {side:left+b.size/2<view.left+view.width/2?'left':'right',ratio:clamp((top-b.top)/Math.max(1,b.bottom-b.top),0,1)};
+    if (freeMove) dock.horizontal = clamp((left-b.left)/Math.max(1,b.right-b.left),0,1);
+    try { host.localStorage.setItem(dockKey,JSON.stringify(dock)); } catch { /* Memory-only Dock fallback. */ }
+  }
   function place() {
-    const b = bounds(), tucked = appearance.get().tucked;
+    const b = bounds(), tucked = isTucked();
     const expanded = tucked && activePanel !== null;
     const {left, top} = dockPosition(b,tucked && !expanded);
     Object.assign(orb.style,{position:'fixed',transform:'none',width:`${b.size}px`,height:`${b.size}px`,left:`${left}px`,top:`${top}px`});
@@ -193,7 +205,8 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   }
   function down(e:PointerEvent) {
     if (disposed || drag || activePanel?.dataset.surfaceState === 'closing' || e.isPrimary === false || e.button !== 0) return;
-    const b = bounds(), left = parseFloat(orb.style.left), top = parseFloat(orb.style.top), tucked = appearance.get().tucked && !activePanel;
+    if (!canReposition()) { suppress = false; return; }
+    const b = bounds(), left = parseFloat(orb.style.left), top = parseFloat(orb.style.top), tucked = isTucked() && !activePanel;
     const direction = dock.side === 'left' ? 1 : -1;
     const peek = tucked && e.pointerType === 'mouse'
       ? clamp((orb.getBoundingClientRect().left - left) * direction, 0, peekDistance(b.size)) : 0;
@@ -242,19 +255,15 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
     } else if (old.mode === 'hold') {
       orb.dataset.mlPeek = '';
       peekTimer = host.setTimeout(clearPeek,640);
-    } else if (old.moved) {
-      const b = old.bounds;
-      dock = {side:old.leftNow+b.size/2<old.view.left+old.view.width/2?'left':'right',ratio:clamp((old.topNow-b.top)/Math.max(1,b.bottom-b.top),0,1)};
-      try { host.localStorage.setItem(dockKey,JSON.stringify(dock)); } catch { /* Memory-only Dock fallback. */ }
-    }
+    } else if (old.moved) saveDock(old.leftNow,old.topNow,old.bounds,old.view);
     if (suppress) { place(); if (old.mode !== 'pull' && old.mode !== 'hold') settlePosition(); }
   }
   function abort(e:PointerEvent) { if (!drag || drag.id !== e.pointerId) return; resetGesture(); place(); settlePosition(); }
-  function enter(e:PointerEvent) { if (appearance.get().tucked && !activePanel && e.pointerType === 'mouse') orb.dataset.mlHover = ''; }
+  function enter(e:PointerEvent) { if (isTucked() && !activePanel && e.pointerType === 'mouse') orb.dataset.mlHover = ''; }
   function leave(e:PointerEvent) { if (e.pointerType === 'mouse') delete orb.dataset.mlHover; }
-  function contextMenu(e:Event) { if (appearance.get().tucked) e.preventDefault(); }
+  function contextMenu(e:Event) { if (isTucked()) e.preventDefault(); }
   function click(e:PointerEvent) {
-    const tucked = appearance.get().tucked;
+    const tucked = isTucked();
     if ((suppress || (tucked && !activePanel)) && (e.detail !== 0 || e.pointerType)) { suppress = false; e.preventDefault(); return; }
     suppress = false;
     const state = activePanel?.dataset.surfaceState;
@@ -284,7 +293,7 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
       retain(panel); activePanel = panel; panel.hidden = false; panel.inert = true; panel.dataset.surfaceState = opening?'opening':'closing';
       if (opening) { cancelOrbReturn(); clearPeek(); delete orb.dataset.mlHover; place(); }
       if (opening) raiseNativeWindow(panel,orb);
-      const returnDock = !opening && appearance.get().tucked ? dockPosition(bounds(),true) : undefined;
+      const returnDock = !opening && isTucked() ? dockPosition(bounds(),true) : undefined;
       if (returnDock) {
         resetGesture();
         if (followFrame) caf(followFrame);
@@ -309,6 +318,13 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   return { presentation,getOrigin:() => disposed?null:orb,
     setActive(active) { if (active) orb.dataset.surfaceActive='true'; else delete orb.dataset.surfaceActive; },
     highlight() { if (!disposed) { orb.inert = false; orb.focus({preventScroll:true}); } },
+    moveToCenter(x,y) {
+      if (disposed || !freeMove) return;
+      const b = bounds();
+      saveDock(x-b.size/2,y-b.size/2,b);
+      place();
+      settlePosition();
+    },
     show:(panel,current) => transition(panel,true,current), close:(panel,current) => transition(panel,false,current), release,
     dispose() {
       if (disposed) return; release(); disposed = true; cancelPointer(); presentation.dispose(); if (followFrame) caf(followFrame); followFrame = 0;

@@ -12,7 +12,32 @@ log.push('PASS 4 个隔离浏览器通过真实 WebRTC 完成行动锁定、生�
 const oldId=await guests[0].evaluate(()=>c.myId);await guests[0].evaluate(()=>c.close());await h.waitForFunction(()=>c.view.players[1].online===false);await guests[0].evaluate(async invite=>{newController();await c.join(invite,{name:'不可覆盖原名',description:'不可覆盖'},3,{password:'咩咩2468'});},invite);await guests[0].waitForFunction(()=>c.view?.results.length===1);assert.equal(await guests[0].evaluate(()=>c.myId),oldId);assert.equal(await guests[0].evaluate(()=>c.view.chat[0].content),'重连后仍然存在');log.push('PASS 原凭据跨席位选择重连，恢复原角色、剧情和聊天室');
 await h.evaluate(()=>{for(let i=0;i<12;i++)c.send('chat',{content:'中文聊天'.repeat(550)+i});});for(const p of guests)await p.waitForFunction(()=>c.view.chat.length===13);await h.evaluate(()=>c.clearChat());for(const p of guests)await p.waitForFunction(()=>c.view.chat.length===0);log.push('PASS 房主清空聊天室同步全部玩家');
 await guests[2].evaluate(()=>c.close());await h.waitForFunction(()=>!c.view.players[3].online);const newcomer=await(await browser.newContext()).newPage();await newcomer.goto('http://127.0.0.1:18792');await newcomer.evaluate(async invite=>{newController();await c.join(invite,{name:'接管者',description:'new'},3,{password:'咩咩2468'});},invite);await newcomer.waitForFunction(()=>c.error?.includes('已经开始'));await newcomer.evaluate(()=>c.requestTakeover(3));await h.waitForFunction(()=>c.pending.length===1);await h.evaluate(()=>c.approve(0));await newcomer.waitForFunction(()=>c.view?.results.length===1);assert.equal(await newcomer.evaluate(()=>c.view.players[3].name),'同名队友');log.push('PASS 新客户端须经房主批准接管离线角色并继承该席位状态');
-await h.evaluate(()=>c.close());await guests[0].waitForFunction(()=>!c.connected);await h.evaluate(async()=>{newController();await c.host(null,null,true);});await guests[0].evaluate(()=>c.reconnect());await guests[0].waitForFunction(()=>c.connected&&c.view?.results.length===1);log.push('PASS 房主从本机存档恢复相同邀请码，玩家重新同步');
+// A deliberate mid-turn departure must release the vote/action gate without losing the seat.
+const quitter=guests[1];
+const quitterId=await quitter.evaluate(()=>c.myId);
+await h.evaluate(()=>c.send('action',{content:'主机继续第二回合'}));
+await quitter.waitForFunction(()=>c.view?.phase==='actions');
+await quitter.evaluate(()=>c.leave());
+assert.equal(await quitter.evaluate(()=>c.mode==='none'&&!c.guestResume.get()),true);
+await h.waitForFunction(()=>c.view.players[2]?.online===false);
+await h.evaluate(()=>c.skip(2));
+for(const player of [guests[0],newcomer]){
+  await player.waitForFunction(()=>c.view?.phase==='actions');
+  await player.evaluate(()=>c.send('action',{content:'我接着调查'}));
+}
+await h.waitForFunction(()=>c.view?.phase==='ready');
+await h.evaluate(()=>c.generate());
+await guests[0].waitForFunction(()=>c.view?.results.length===2);
+assert.equal(await quitter.evaluate(()=>c.view),null);
+await quitter.evaluate(async invite=>{
+  newController();
+  await c.join(invite,{name:'回到原位',description:'fixture'},2,{password:'咩咩2468'});
+},invite);
+await quitter.waitForFunction(()=>c.view?.results.length===2);
+assert.equal(await quitter.evaluate(()=>c.myId),quitterId);
+assert.equal(await quitter.evaluate(()=>c.view.results[1].status),'<status>user2专属状态</status>');
+log.push('PASS 队友在待行动时主动离房，房主跳过离线席位继续生成；手动重入恢复身份与漏掉的回合');
+await h.evaluate(()=>c.close());await guests[0].waitForFunction(()=>!c.connected);await h.evaluate(async()=>{newController();await c.host(null,null,true);});await guests[0].evaluate(()=>c.reconnect());await guests[0].waitForFunction(()=>c.connected&&c.view?.results.length===2);log.push('PASS 房主从本机存档恢复相同邀请码，玩家重新同步');
 // Production bundle UI, using a minimal ST surface for display only.
 const ui=await(await browser.newContext({viewport:{width:1100,height:950}})).newPage();await ui.goto('http://127.0.0.1:18792');await ui.addScriptTag({content:`window.SillyTavern={getContext:()=>({characterId:0,getCurrentChatId:()=> 'fixture-chat',name1:'星野',powerUserSettings:{persona_description:'旅途中的年轻记录者。',personas:{'fixture.png':'星野'},persona_descriptions:{'fixture.png':{description:'旅途中的年轻记录者。'}}}})};`});await ui.addScriptTag({url:'http://127.0.0.1:18792/lobby.js'});await ui.locator('[data-lobby-main]').click();await ui.locator('.mm-main').waitFor({state:'visible'});await ui.screenshot({path:'test-results/desktop.png'});await ui.locator('[data-act="entry:create"]').click();await ui.locator('[data-detail="network"] summary').click();await ui.locator('[data-field="network"]').fill(JSON.stringify({host:'127.0.0.1',port:18793,path:'/',secure:false,config:{iceServers:[]}}));await ui.locator('[data-field="password"]').fill('12345678');await ui.locator('[data-act="host"]').click();await ui.locator('.mm-roomhead').waitFor();await ui.locator('[data-act="lock:3"]').click();await ui.locator('[data-act="lock:2"]').click();assert.equal(await ui.locator('.mm-seat.locked').count(),2);assert.equal(await ui.locator('[data-act="lock:1"]').isDisabled(),true);await ui.locator('[data-act="lock:2"]').click();assert.match(await ui.locator('.mm-invite').inputValue(),/^\d{6}$/);await ui.locator('.mm-main').screenshot({path:'test-results/short-password-slots.png'});await ui.setViewportSize({width:390,height:844});await ui.screenshot({path:'test-results/mobile.png'});assert.ok(await ui.locator('.mm-main').evaluate(el=>el.getBoundingClientRect().width<=390));await ui.locator('[data-act="settings"]').click();await ui.locator('[data-setting="tucked"]').click();assert.equal(await ui.evaluate(()=>JSON.parse(localStorage.getItem('miemie_multiplayer_lobby_launcher_appearance_v1')).tucked),true);log.push('PASS 成品脚本桌面/手机界面、创建房间、潜航设置');
 await h.evaluate(()=>c.kick(1));await guests[0].waitForFunction(()=>c.mode==='none'&&c.error?.includes('移出'));assert.equal(await h.evaluate(()=>c.view.players[1].online),false);await guests[0].evaluate(async invite=>{newController();await c.join(invite,{name:'被踢者',description:'test'},1,{password:'咩咩2468'});},invite);await guests[0].waitForFunction(()=>c.mode==='guest'&&c.error?.includes('已经开始'));await guests[0].evaluate(()=>c.requestTakeover(1));await h.waitForFunction(()=>c.pending.length===1);await h.evaluate(()=>c.approve(0));await guests[0].waitForFunction(()=>c.view?.players[1]?.online);log.push('PASS 踢出取消旧凭据；手动重新进入按开局后的接管权限执行');await h.evaluate(()=>c.end());await guests[0].waitForFunction(()=>c.mode==='none'&&c.view===null);log.push('PASS 房主结束联机，来宾清空房间数据');

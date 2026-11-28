@@ -95,7 +95,7 @@ try{
  await host.waitForFunction(()=>c.view.mapsReady);
  await guest.evaluate(()=>c.send('ready',{ready:true}));
  await host.waitForFunction(()=>c.view?.players.filter(player=>player?.ready).length===2);
- await host.evaluate(()=>{c.start();c.send('action',{content:'房主行动'});});
+ await host.evaluate(async()=>{await c.start();c.send('action',{content:'房主行动'});});
  await guest.waitForFunction(()=>c.view.phase==='actions');
  await guest.evaluate(()=>c.send('action',{content:'来宾行动'}));
  await host.waitForFunction(()=>c.view.phase==='ready');

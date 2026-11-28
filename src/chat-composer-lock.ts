@@ -1,13 +1,10 @@
 const nativeButtons = '#send_but, #option_regenerate, #option_continue, #mes_continue, #mes_impersonate, .swipe_left, .swipe_right, .mes_img_swipe_left, .mes_img_swipe_right, .mes_create_branch, .mes_create_bookmark, #option_new_bookmark';
 const swipePickerControls = '.swipes-counter, .mes_swipe_picker';
 
-export function createChatComposerLock(doc: Document) {
+export function createChatComposerLock(doc: Document, actionPanel: HTMLElement) {
   let input: HTMLTextAreaElement | null = null;
+  let replaced: HTMLElement | null = null;
   let originalReadOnly = false;
-  const note = doc.createElement('p');
-  note.className = 'mm-lobby-send-note';
-  note.setAttribute('role', 'status');
-  note.textContent = '联机对话 · 行动、重 Roll 与分支请使用回合行动球';
   const stop = (event: Event) => {
     if (!input) return;
     const target = event.target && 'closest' in event.target ? event.target as Element : null;
@@ -30,17 +27,20 @@ export function createChatComposerLock(doc: Document) {
 
   function sync(locked: boolean) {
     const next = locked ? doc.querySelector<HTMLTextAreaElement>('#send_textarea') : null;
-    if (next === input) return;
+    const anchor = next?.closest<HTMLElement>('#send_form') ?? next;
+    if (next === input && anchor === replaced && (!anchor || anchor.nextElementSibling === actionPanel)) return !!next;
     if (input) input.readOnly = originalReadOnly;
-    note.remove();
+    replaced?.classList.remove('mm-native-composer-replaced');
+    actionPanel.remove();
     input = next;
-    if (input) {
+    replaced = anchor;
+    if (input && anchor) {
       originalReadOnly = input.readOnly;
       input.readOnly = true;
-      const form = input.closest('#send_form');
-      if (form) form.before(note);
-      else input.before(note);
+      anchor.classList.add('mm-native-composer-replaced');
+      anchor.after(actionPanel);
     }
+    return !!next;
   }
 
   return {sync, dispose() {

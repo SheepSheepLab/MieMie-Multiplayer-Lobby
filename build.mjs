@@ -1,4 +1,4 @@
-import {PRODUCT_IDENTITY as PRODUCT} from './product.mjs';
+import {PRODUCT_IDENTITY as PRODUCT,isProductVersion} from './product.mjs';
 import {build} from 'esbuild';
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,copyFile, readdir} from 'node:fs/promises';
@@ -15,7 +15,7 @@ if(turnCredentialUrl){
   if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash)throw Error('The built-in TURN service must use a public HTTPS URL without credentials');
 }
 const hash=value=>createHash('sha256').update(value).digest('hex');
-if(!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version))throw Error('Product version must be plain MAJOR.MINOR.PATCH');
+if(!isProductVersion(version))throw Error('Product version must be MAJOR.MINOR.PATCH with one digit each for MINOR and PATCH');
 if(pkg.name!==PRODUCT.packageName||pkg.author!==PRODUCT.author||pkg.repository!==PRODUCT.repository||pkg.license!=='GPL-3.0-or-later')throw Error('Product identity mismatch');
 if(lock.name!==pkg.name||lock.version!==version||lock.packages[''].name!==pkg.name||lock.packages[''].version!==version)throw Error('Lockfile identity mismatch');
 if(manifest.version!==version||manifest.name!==PRODUCT.name||manifest.author!==PRODUCT.author||
@@ -23,7 +23,7 @@ if(manifest.version!==version||manifest.name!==PRODUCT.name||manifest.author!==P
    manifest.contributes.launcher.title!==PRODUCT.launcherName||manifest.entry!=='lobby.js')
   throw Error('Release manifest identity mismatch');
 await mkdir('dist',{recursive:true});
-await build({entryPoints:['src/main.ts'],bundle:true,format:'iife',target:['safari16','chrome110'],outfile:'dist/lobby.js',loader:{'.css':'text','.png':'dataurl'},define:{__MIEMIE_TURN_CREDENTIAL_URL__:JSON.stringify(turnCredentialUrl)},legalComments:'eof',minify:false});
+await build({entryPoints:['src/main.ts'],bundle:true,format:'iife',target:['safari16','chrome110'],outfile:'dist/lobby.js',loader:{'.css':'text','.png':'dataurl','.jpg':'dataurl','.wav':'dataurl','.ttf':'dataurl'},define:{__MIEMIE_TURN_CREDENTIAL_URL__:JSON.stringify(turnCredentialUrl)},legalComments:'eof',minify:false});
 await mkdir('dist/licenses',{recursive:true});
 let notices=await readFile('THIRD_PARTY_NOTICES.txt','utf8');
 for(const file of ['BRAND.md','ASSETS-LICENSE.md']){await copyFile(file,'dist/'+file);notices+='\n\n'+file+'\n'+await readFile(file,'utf8');}

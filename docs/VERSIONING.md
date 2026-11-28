@@ -1,9 +1,15 @@
 # 版本规范
 
-新产品版本只使用无前导零的 `MAJOR.MINOR.PATCH`。禁止 alpha、beta、dev、hub、build 后缀及加号元数据。
+新产品版本只使用无前导零的 `MAJOR.MINOR.PATCH`。MAJOR 可为多位整数，MINOR 和 PATCH 各为一位数字（0–9）。例如 `10.0.0` 合规，`0.10.0` 和 `0.9.10` 不合规。禁止 alpha、beta、dev、hub、build 后缀及加号元数据。
 PATCH 用于修复与小范围改进，MINOR 用于新增功能或阶段版本，MAJOR 按批准的兼容性决策升级。Git Tag 为 `v<version>`；Pre-release 是 GitHub 状态，不是版本字符串。
 
+GitHub Release 标题使用 `MieMie Multiplayer Lobby <version>`，例如 `MieMie Multiplayer Lobby 0.9.1`。正式发布和预发布使用同一标题格式。
+
 唯一版本源为 package.json。锁文件必须一致；构建器在生成前校验格式与身份，脚本名称、ASCII 安装文件名及 UI 均读取该版本。历史脚本名称中的“测试版”仅描述当时交付状态。0.5.0 起，脚本名称为“咩咩联机大厅 <version>”，构建同时校验 Manifest 版本与发布身份。
+
+每个待发布版本先确定一个候选产品版本。本地修改、构建和多轮验收沿用该候选版本号。Owner 确认验收通过后，用同一版本号创建 Git Tag 和 GitHub Release。需要区分本地构建时，使用提交 SHA 或安装包 SHA-256 记录验收对象。
+
+发布说明以上一个已发布的 GitHub 版本为起点，汇总最终候选版本中保留的改动。发布后的修复进入下一候选版本。
 
 0.4.5 命名校准的实际基线为 0.4.5：此前在 0.4.4 基础上完成设置悬停和点击关闭、循环开局仪式，并已在备用账号酒馆启用。Owner 任务书中的 0.4.4 是截图时点；依任务书“以实际代码审计为准”保留 0.4.5，不倒退或提升到 0.5.0。
 0.4.5 校准仅为未正式发行开发基线的命名整理。没有执行 Commit、Tag、Release 或远程发布。

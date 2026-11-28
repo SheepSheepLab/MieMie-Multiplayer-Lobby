@@ -11,7 +11,8 @@ export type NativePresentation = {
   run(panel: HTMLElement, opening: boolean, returnDock?: Point): Promise<boolean>;
   cancel(): void; release(): void; follow(): void; dispose(): void;
 };
-export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonElement, bounds: () => NativeBounds): NativePresentation {
+export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonElement, bounds: () => NativeBounds,
+  panelPosition?: () => Point | undefined, centered = false): NativePresentation {
   const doc = host.document, animations = new Set<Animation>(), cleanups = new Set<() => void>();
   let generation = 0, activePanel: HTMLElement | null = null, disposed = false;
   const reduced = () => !!host.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -33,8 +34,10 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
     const width = Math.max(1, Math.min(parseFloat(css.getPropertyValue('--mm-window-width')) || 600, b.right + b.size - b.left));
     const height = Math.max(1, Math.min(parseFloat(css.getPropertyValue('--mm-window-height')) || 780, b.bottom + b.size - b.top));
     const sideLeft = o.left + o.width / 2 > (b.left + b.right + b.size) / 2 ? o.left - width - 12 : o.right + 12;
-    const left = Math.max(b.left, Math.min(b.right + b.size - width, sideLeft));
-    const top = Math.max(b.top, Math.min(b.bottom + b.size - height, o.top + o.height / 2 - height / 2));
+    const preferred=panelPosition?.();
+    const anchorLeft = centered ? o.left + (o.width - width) / 2 : sideLeft;
+    const left = Math.max(b.left, Math.min(b.right + b.size - width, preferred?.left ?? anchorLeft));
+    const top = Math.max(b.top, Math.min(b.bottom + b.size - height, preferred?.top ?? o.top + o.height / 2 - height / 2));
     panel.dataset.presentation = 'native';
     for (const [key, value] of Object.entries({ position:'fixed', left:`${left}px`, top:`${top}px`, right:'auto', bottom:'auto', transform:'none', width:`${width}px`, height:`${height}px`, 'max-height':`${height}px` }))
       panel.style.setProperty(key, value, key === 'transform' ? '' : 'important');
@@ -107,8 +110,15 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
     if (typeof panel.animate === 'function' && !reduced() && r.width && r.height && o.width) {
       const css = host.getComputedStyle(orb);
       const dock = !opening && typeof orb.animate === 'function' ? returnDock : undefined;
-      const small = { transform:`translate(${o.left-r.left}px,${o.top-r.top}px) scale(${o.width/r.width},${o.height/r.height})`, opacity:0, clipPath:'inset(0 round 50%)' };
-      const large = { transform:'none', opacity:1, clipPath:`inset(0 round ${host.getComputedStyle(panel).borderRadius})` };
+      const radius = host.getComputedStyle(panel).borderRadius;
+      const small = centered ? {
+        opacity:0,
+        clipPath:`inset(${Math.max(0,o.top-r.top)}px ${Math.max(0,r.right-o.right)}px ${Math.max(0,r.bottom-o.bottom)}px ${Math.max(0,o.left-r.left)}px round ${Math.min(o.width,o.height)/2}px)`,
+      } : {
+        transform:`translate(${o.left-r.left}px,${o.top-r.top}px) scale(${o.width/r.width},${o.height/r.height})`, opacity:0, clipPath:'inset(0 round 50%)',
+      };
+      const large = centered ? {opacity:1,clipPath:`inset(0px 0px 0px 0px round ${radius})`}
+        : {transform:'none',opacity:1,clipPath:`inset(0 round ${radius})`};
       const origin = panel.style.transformOrigin, willChange = panel.style.willChange;
       panel.style.transformOrigin = '0 0'; panel.style.willChange = 'transform,opacity,clip-path'; orb.dataset.surfaceActive = 'true';
       let cleaned = false;
@@ -129,6 +139,10 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
           const retreat = [{translate:'0px 0px'},{translate:`${dock.left-o.left}px ${dock.top-o.top}px`}];
           const retreatMotion = {duration:motion.duration, easing:'ease-in-out'};
           await Promise.all([panelFlight, animate(panel,retreat,retreatMotion,startTime), animate(orb,retreat,retreatMotion,startTime)]);
+        } else if (orb.hasAttribute('data-chat-expanded')) {
+          const fade=opening?[{opacity:1},{opacity:0,offset:.45},{opacity:0}]:
+            [{opacity:0},{opacity:0,offset:.58},{opacity:1}];
+          await Promise.all([panelFlight,animate(orb,fade,motion)]);
         } else await panelFlight;
       } catch (error) { hero?.cleanup(); throw error; } finally { cleanup(); }
     }

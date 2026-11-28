@@ -1,3 +1,6 @@
+import {closeLobbyModal,showLobbyModal} from './presentation/lobby-modal';
+import {createDialogMotion} from './presentation/dialog-motion';
+
 type Question = {title: string; description: string; confirm: string; danger?: boolean};
 
 export function createLobbyConfirmation(doc: Document) {
@@ -15,6 +18,7 @@ export function createLobbyConfirmation(doc: Document) {
       </div>
     </div>`;
   doc.body.append(dialog);
+  const motion = createDialogMotion(dialog);
   const title = dialog.querySelector<HTMLElement>('#mm-confirm-title')!;
   const description = dialog.querySelector<HTMLElement>('#mm-confirm-description')!;
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-confirm-cancel]')!;
@@ -26,17 +30,18 @@ export function createLobbyConfirmation(doc: Document) {
     const finish = complete;
     if (!finish) return false;
     complete = undefined;
-    dialog.close();
+    motion.reset();
+    closeLobbyModal(dialog);
     if (origin?.isConnected) origin.focus({preventScroll: true});
     origin = undefined;
     finish(accepted);
     return true;
   }
-  cancel.addEventListener('click', () => resolve(false));
-  accept.addEventListener('click', () => resolve(true));
+  cancel.addEventListener('click', () => motion.exit(() => resolve(false)));
+  accept.addEventListener('click', () => motion.exit(() => resolve(true)));
   dialog.addEventListener('cancel', event => {
     event.preventDefault();
-    resolve(false);
+    motion.exit(() => resolve(false));
   });
   dialog.addEventListener('close', () => {
     if (!dialog.open) resolve(false);
@@ -50,7 +55,8 @@ export function createLobbyConfirmation(doc: Document) {
       accept.textContent = question.confirm;
       accept.classList.toggle('danger', !!question.danger);
       origin = trigger;
-      dialog.showModal();
+      showLobbyModal(dialog);
+      motion.enter();
       cancel.focus({preventScroll: true});
       return new Promise<boolean>(finish => { complete = finish; });
     },

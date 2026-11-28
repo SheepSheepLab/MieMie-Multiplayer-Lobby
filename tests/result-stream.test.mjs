@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {Room} from '../src/room.mjs';
+import {Controller} from '../src/controller.mjs';
+import {prepareActionSegments} from '../src/action-segments.mjs';
+
+test('剧情只在变化时补发，旧版、重连和接管各自获得正确的完整记录',()=>{
+ const store={getItem:()=>null,setItem(){}};
+ const room=Room.create({name:'房主'},'host','联机','mixed');
+ const hostId=room.state.players[0].id;
+ const token='x'.repeat(32);
+ const guestId=room.join({name:'队友'},token);
+ room.ready(guestId,true);
+ room.start('test',[]);
+ room.action(hostId,{id:'host',round:1,segments:prepareActionSegments('我调查~~房主密令~~','mixed')});
+ room.action(guestId,{id:'guest',round:1,segments:prepareActionSegments('我留下~~队友密令~~','mixed')});
+ const result=room.commit(room.beginGeneration(),'初稿\n<user0><status>房主状态</status></user0>\n<user1><status>队友状态</status></user1>');
+ const host=new Controller(store,{}),guest=new Controller(store,{});
+ Object.assign(host,{room,myId:hostId,mode:'host',connected:true,floorReceipts:new WeakMap(),attachmentPeers:new WeakSet()});
+ host.broadcast=()=>{};
+ const connection=()=>({open:true,close(){this.open=false;},send(frame){this.last=structuredClone(frame);}});
+ const join=(conn,resultStream)=>host.receive(conn,{type:'join',token,profile:{name:'队友'},privateActions:1,collaborationProtocol:1,resultStream});
+ const newPeer=connection();
+ join(newPeer,1);
+ host.sendState(newPeer,guestId);
+ const first=newPeer.last;
+ guest.guestReceive(first);
+ const history=guest.view.results;
+ assert.equal(history[0].story,'初稿');
+ assert.equal(history[0].status,'<status>队友状态</status>');
+ assert.equal(history[0].actions[1].segments[1].encoded,Buffer.from('队友密令').toString('base64'));
+ assert.notEqual(history[0].actions[0].segments[1].encoded,Buffer.from('房主密令').toString('base64'));
+ room.change(state=>{state.error='状态更新';});
+ host.sendState(newPeer,guestId);
+ assert.equal(Object.hasOwn(newPeer.last.view,'results'),false);
+ guest.guestReceive(newPeer.last);
+ assert.equal(guest.view.results,history);
+ assert.equal(guest.view.error,'状态更新');
+
+ room.change(()=>{result.displayStory='润色正文';result.displayRevision=1;});
+ host.sendState(newPeer,guestId);
+ guest.guestReceive(newPeer.last);
+ assert.equal(guest.view.results[0].story,'润色正文');
+ assert.deepEqual(guest.view.results[0].displayReceipts,{sent:0,total:1});
+ host.receive(newPeer,{type:'floor-ready',resultId:result.id,variant:0,revision:1});
+ host.sendState(newPeer,guestId);
+ assert.deepEqual(newPeer.last.view.results[0].displayReceipts,{sent:1,total:1});
+
+ const oldPeer=connection();
+ join(oldPeer,undefined);
+ host.sendState(oldPeer,guestId);
+ host.sendState(oldPeer,guestId);
+ assert.equal(oldPeer.last.view.results[0].story,'润色正文');
+ const reconnect=connection();
+ join(reconnect,1);
+ host.sendState(reconnect,guestId);
+ assert.equal(reconnect.last.view.results[0].story,'润色正文');
+
+ room.disconnect(guestId);
+ room.takeover(1,'new-token');
+ host.sendState(reconnect,guestId);
+ assert.equal(reconnect.last.view.results[0].actions[1].segments[1].encoded,undefined);
+});

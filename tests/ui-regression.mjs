@@ -24,7 +24,7 @@ try{
   }});
   SillyTavern.getContext=()=>context;
   window.headerFixture={context,emit(key){for(const fn of events.get(eventTypes[key])??[])fn('test event payload');},
-   count:()=>[...events.values()].reduce((sum,group)=>sum+group.size,0)};
+   count:key=>key?(events.get(eventTypes[key])?.size??0):[...events.values()].reduce((sum,group)=>sum+group.size,0)};
  });
  await page.addScriptTag({url:'/lobby.js'});const panel=page.locator('.mm-main');const orb=page.locator('[data-lobby-main]');await orb.waitFor();assert.equal(await panel.isHidden(),true);await page.addScriptTag({url:'/lobby.js'});assert.equal(await panel.count(),1);assert.equal(await panel.isHidden(),true);await orb.click();await panel.locator('[data-act="settings"]').waitFor();await page.locator('.mm-main[data-surface-state="open"]').waitFor();
  assert.equal(await panel.locator('header h2').innerText(),'咩咩联机大厅 '+version);
@@ -41,7 +41,8 @@ try{
  assert.equal(await subtitle.innerText(),'请打开单人角色聊天');
  await page.evaluate(()=>{delete headerFixture.context.groupId;headerFixture.context.characterId=0;headerFixture.emit('CHARACTER_EDITED');});
  assert.equal(await subtitle.innerText(),'当前角色：沙盒角色');
- assert.equal(await page.evaluate(()=>headerFixture.count()),7);
+ assert.equal(await page.evaluate(()=>headerFixture.count('CHAT_CHANGED')),2);
+ assert.equal(await page.evaluate(()=>headerFixture.count('PERSONA_UPDATED')),1);
  await panel.locator('header').screenshot({path:`test-results/header-${version}-${browserLabel}.png`});
  assert.equal(await page.locator('#other-tool').evaluate(e=>getComputedStyle(e).borderTopWidth),'0px');assert.equal(await panel.locator('header [data-act="close"]').count(),0);assert.equal(await panel.locator('footer [data-act="close"]').innerText(),'返回');assert.equal(await panel.locator('footer [data-setting]').count(),0);
  assert.equal(await panel.locator('img[data-tool-icon]').evaluate(e=>e.complete&&e.naturalWidth===1254),true);assert.equal(await page.locator('[data-lobby-main] img').evaluate(e=>e.complete&&e.naturalWidth===1254),true);
@@ -77,31 +78,16 @@ try{
  assert.equal(await panel.locator('[data-act="host"]').isDisabled(),true);
  await page.evaluate(()=>{headerFixture.context.getCurrentChatId=()=> 'fixture-chat';headerFixture.emit('CHAT_CHANGED');});
  assert.equal(await panel.locator('[data-act="host"]').isEnabled(),true);
- await page.locator('.mm-scroll').evaluate(e=>e.scrollTop=350);const scroll=await page.locator('.mm-scroll').evaluate(e=>e.scrollTop);
+ await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=350);const scroll=await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop);
  await settings.click();assert.equal(await page.locator('.mm-frame').evaluate(e=>e.inert),true);await page.locator('[data-setting="size"]').fill('125');await page.locator('[data-setting="tucked"]').click();assert.equal(await page.locator('[data-size-value]').innerText(),'125%');assert.equal(await page.locator('[data-setting="tucked"]').getAttribute('aria-checked'),'true');
  await page.waitForTimeout(250);await panel.screenshot({path:`test-results/settings-${version}.png`});
- await page.locator('[data-settings-back]').click();assert.equal(await settings.evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');assert.equal(await page.locator('.mm-scroll').evaluate(e=>e.scrollTop),scroll);
- await settings.click();await page.keyboard.press('Escape');assert.equal(await page.locator('.mm-settings-layer').isHidden(),true);assert.equal(await panel.isVisible(),true);
+ await page.locator('[data-settings-back]').click();await page.locator('.mm-settings-layer').waitFor({state:'hidden'});assert.equal(await settings.evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');assert.equal(await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop),scroll);
+ await settings.click();await page.keyboard.press('Escape');await page.locator('.mm-settings-layer').waitFor({state:'hidden'});assert.equal(await panel.isVisible(),true);
  await settings.click();await page.locator('[data-setting="size"]').focus();await page.keyboard.press('Shift+Tab');assert.equal(await page.locator('[data-settings-back]').evaluate(e=>e===document.activeElement),true);await page.keyboard.press('Tab');assert.equal(await page.locator('[data-setting="size"]').evaluate(e=>e===document.activeElement),true);await page.locator('[data-settings-back]').click();
  await settings.hover();await page.waitForTimeout(220);assert.equal(await settings.evaluate(e=>getComputedStyle(e).borderTopWidth),'0px');assert.match(await settings.evaluate(e=>getComputedStyle(e).backgroundColor),/^rgba\(197, 166, 107, 0\.12[0-9]*\)$/);await settings.screenshot({path:`test-results/settings-hover-${version}.png`});
- await settings.click();await page.locator('[data-act="preview-opening"]').click();
- const ceremony=page.locator('.mm-opening');await ceremony.waitFor({state:'visible'});
- assert.equal(await ceremony.evaluate(e=>e.matches(':modal')),true);
- await orb.evaluate(e=>e.focus());assert.equal(await ceremony.locator('button').evaluate(e=>e===document.activeElement),true);
- await page.keyboard.press('Shift+Tab');assert.equal(await ceremony.locator('button').evaluate(e=>e===document.activeElement),true);
-
- await page.waitForTimeout(5500);assert.equal(await ceremony.isVisible(),true);
- await page.setViewportSize({width:640,height:320});
- const confirm=await ceremony.locator('button').boundingBox();
- assert.ok(confirm.y>=0&&confirm.y+confirm.height<=320);
- await page.setViewportSize({width:1100,height:950});
- assert.equal(await ceremony.locator('.mm-opening-spark').count(),16);
- assert.equal(await ceremony.locator('.mm-opening-ring i').first().evaluate(e=>getComputedStyle(e).animationIterationCount),'infinite');
- await page.keyboard.press('Escape');assert.equal(await ceremony.isVisible(),true);
- await ceremony.screenshot({path:`test-results/ceremony-${version}.png`});
- await ceremony.locator('button').click();assert.equal(await ceremony.count(),0);assert.equal(await page.locator('[data-act="preview-opening"]').evaluate(e=>e===document.activeElement),true);
- await page.locator('[data-settings-back]').click();
- await page.locator('.mm-scroll').evaluate(e=>e.scrollTop=0);await panel.screenshot({path:`test-results/lobby-${version}.png`});
+ await settings.click();assert.equal(await page.locator('[data-act="preview-opening"]').count(),0);
+ await page.locator('[data-settings-back]').click();await page.locator('.mm-settings-layer').waitFor({state:'hidden'});
+ await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=0);await panel.screenshot({path:`test-results/lobby-${version}.png`});
  await page.locator('footer [data-act="close"]').click();await panel.waitFor({state:'hidden'});await page.evaluate(()=>{void window.__miemieMultiplayerLobbyV1.open()});await panel.waitFor({state:'visible'});const veil=page.locator('[data-multiplayer-lobby-surface-veil]');await veil.waitFor({state:'attached'});
  assert.match(await veil.evaluate(e=>getComputedStyle(e).backgroundColor), /^rgba\(5, 33, 58, 0\.72[0-9]*\)$/);
  const blurSource=page.locator('.mm-frame');
@@ -116,7 +102,7 @@ try{
  await hero.evaluate(e=>{for(const animation of e.closest('.mm-main').getAnimations({subtree:true})) animation.play();});
  await veil.waitFor({state:'detached'});assert.equal(await page.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');
  await page.addScriptTag({url:'/lobby.js'});assert.equal(await panel.count(),1);
- await page.setViewportSize({width:390,height:844});await settings.click();await panel.screenshot({path:`test-results/settings-mobile-${version}.png`});const bounds=await page.locator('.mm-settings-dialog').boundingBox();assert.ok(bounds.x>=0&&bounds.x+bounds.width<=390&&bounds.y>=0&&bounds.y+bounds.height<=844);
+ await page.setViewportSize({width:390,height:844});await settings.click();await panel.locator('.mm-settings-layer').evaluate(node=>Promise.allSettled(node.getAnimations().map(a=>a.finished)));await panel.screenshot({path:`test-results/settings-mobile-${version}.png`});const bounds=await page.locator('.mm-settings-dialog').boundingBox();assert.ok(bounds.x>=0&&bounds.x+bounds.width<=390&&bounds.y>=0&&bounds.y+bounds.height<=844);
  await page.setViewportSize({width:320,height:700});
  await page.locator('[data-settings-back]').click();
  const mobileHeader=await panel.locator('header').evaluate(header=>{

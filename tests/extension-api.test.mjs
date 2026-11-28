@@ -67,9 +67,64 @@ test('附件只接受对应 MIME 的相对路径，并在完整校验后保存',
  await guest.receive({type:'attachment-chunk',hash:entry.hash,index:0,transferId:next.transferId,data:btoa('1234')});
  assert.equal(guest.status(entry.hash),'ready');
  assert.equal(requests.at(-1).type,'attachment-ready');
- assert.equal(await [...blobs.values()][0].text(),await blob.text());
+  const saved=[...blobs.values()][0];
+ assert.ok(saved instanceof ArrayBuffer);
+ assert.equal(new TextDecoder().decode(saved),await blob.text());
  guest.reset();
  await guest.pump();
  assert.equal(requests.at(-1).type,'attachment-ready');
  guest.reset(true);
+ blobs.set('attachment:room:'+entry.hash,blob);
+ await guest.pump();
+ assert.equal(guest.status(entry.hash),'ready');
+ guest.reset(true);
+});
+
+
+test('a replacement attachment starts immediately while the previous cache lookup is pending',async()=>{
+  const room={id:'room',results:[{attachments:[]}]};
+  let release;
+  const lookup=new Promise(resolve=>{release=resolve;});
+  const queries=[];
+  const messages=[];
+  const store={get:key=>{queries.push(key);return queries.length===1?lookup:Promise.resolve(null);}};
+  const conn={open:true,send:message=>messages.push(message)};
+  const receiver=createSharedAttachments({store,view:()=>room,connection:()=>conn,changed(){}});
+  const first=await receiver.prepare('scene/a.wav',new Blob(['one'],{type:'audio/wav'}),'audio');
+  const replacement=await receiver.prepare('scene/a.wav',new Blob(['two'],{type:'audio/wav'}),'audio');
+  room.results[0].attachments=[first.entry];
+  const pending=receiver.pump();
+  room.results[0].attachments=[replacement.entry];
+  await receiver.pump();
+  release(null);
+  try{
+    await pending;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(queries.length,2);
+    assert.deepEqual(messages.map(message=>message.hash),[replacement.entry.hash]);
+  }finally{conn.open=false;receiver.reset(true);}
+});
+
+test('a newer attachment request is served when the old request is still reading storage',async()=>{
+  const room={id:'room',results:[{attachments:[]}]};
+  let release;
+  const waiting=new Promise(resolve=>{release=resolve;});
+  const messages=[];
+  const contents=new Map();
+  let queries=0;
+  const store={get:async key=>++queries===1?waiting:contents.get(key)};
+  const conn={open:true,send:message=>messages.push(message)};
+  const sender=createSharedAttachments({store,view:()=>room,connection:()=>null,changed(){}});
+  const first=await sender.prepare('scene/a.wav',new Blob(['old'],{type:'audio/wav'}),'audio');
+  const replacement=await sender.prepare('scene/a.wav',new Blob(['new'],{type:'audio/wav'}),'audio');
+  room.results[0].attachments=[first.entry];
+  const request=entry=>({hash:entry.hash,transferId:crypto.randomUUID(),start:0});
+  const pending=sender.sendWindow(conn,'room',request(first.entry),()=>true);
+  room.results[0].attachments=[replacement.entry];
+  contents.set('attachment:room:'+replacement.entry.hash,replacement.blob);
+  const latest=request(replacement.entry);
+  await sender.sendWindow(conn,'room',latest,()=>true);
+  release(first.blob);
+  await pending;
+  assert.deepEqual(messages,[{type:'attachment-chunk',hash:latest.hash,transferId:latest.transferId,index:0,data:btoa('new')}]);
 });
