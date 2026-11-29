@@ -23,6 +23,11 @@ export function actionPreview(draft:string){
 }
 export function mapProgressLabel(sync:any){
  if(sync?.receivedBytes!==undefined){
+  if(sync.allBytes!==undefined){
+   const size=(bytes:number)=>(bytes/(1024*1024)).toFixed(2)+' MiB';
+   const percent=sync.resourceBytes?Math.min(100,Math.floor(sync.receivedBytes/sync.resourceBytes*100)):100;
+   return '房间资源 '+size(sync.allBytes)+' · 已缓存 '+size(sync.cachedBytes)+' · 本次下载 '+size(sync.resourceBytes)+' · '+percent+'%';
+  }
   if(!sync.resourceBytes)return '正在读取房间资源清单…';
   return '正在同步房间资源 · '+Math.min(100,Math.floor(sync.receivedBytes/sync.resourceBytes*100))+'%';
  }

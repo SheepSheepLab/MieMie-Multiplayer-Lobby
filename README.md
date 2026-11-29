@@ -1,7 +1,7 @@
 # 咩咩联机大厅 / MieMie Multiplayer Lobby
 
 咩咩联机大厅是 2–4 人酒馆 AIRP 工具。由房主运行 AI，队友共享剧情并接收各自的状态栏。房间支持公开、暗行动与混合行动、队伍聊天及断线恢复。
-当前正式版本为 1.0.1，公开测试版本为 [1.1.0](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.1.0)。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
+当前正式版本为 1.0.1，公开测试版本为 [1.1.1](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.1.1)。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
 产品作者及生态发起人为 SheepSheep。SheepSheepLab 是官方开发、维护与发布命名空间。
 从 [1.0.1 正式版](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.0.1) 下载 `MieMie-Multiplayer-Lobby-Extension-1.0.1.json`，在酒馆助手的全局脚本中导入并启用。已经使用咩咩 Hub 的玩家也可通过官方 GitHub 仓库安装或更新。
 
@@ -10,9 +10,11 @@
 从源码构建时先执行 `npm ci`，再执行 `npm run build`。需要重建含官方香港中继的发布包时，将环境变量 `MIEMIE_TURN_CREDENTIAL_URL` 设为 `https://turn.sheepsheeplab.com/v1/ice` 后构建。
 0.5.1 的大厅主标题与其他咩咩工具对齐，副标题实时显示当前打开的单人角色聊天。
 
-### 1.1.0 公开测试版的成员体验
+### 公开测试版的成员体验
 
-参加测试时，请房主和成员都更新到 1.1.0。通过咩咩 Hub 检查大厅更新，或下载公测附件 `MieMie-Multiplayer-Lobby-Extension-1.1.0.json` 并导入酒馆助手的全局脚本。
+参加测试时，请房主和成员都更新到 1.1.1。通过咩咩 Hub 检查大厅更新，或下载公测附件 `MieMie-Multiplayer-Lobby-Extension-1.1.1.json` 并导入酒馆助手的全局脚本。
+
+1.1.1 起，房间地图按资源同步，取消了原先的 16 MiB 整房大小限制。初次加入时会显示资源总量、已有缓存和本次需要下载的大小。编辑正则、世界书条目或绑定关系后，只传变化的资源块和目录。下载中断可以重试，已校验的块会复用；本机空间不足时，释放空间后可继续。聊天里单独发送的附件沿用原有规则。
 
 大厅首页的「我的房间」按本机身份列出创建和加入过的房间。主机从选中的开场白创建新的原生联机聊天，也可选择沿用已有剧情，并决定旧楼层是否随房间分享。联机者通过在线状态确认主机正在主持该房间后返回原席位。双方在酒馆原生楼层 RP，主机使用自己的模型连接，联机者接收公共剧情及本人状态栏。
 

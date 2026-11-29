@@ -572,7 +572,7 @@ function boot(){
     const row=controller.library.list().find(row=>row.id===id);
     if(!row)throw Error('找不到本地房间');
     if(kind==='browse-room'){
-      controller.browsing={...row,groups:await adapter.mapStore.get('inventory:'+id)??[]};
+      controller.browsing={...row,groups:await controller.readInventory(id)??[]};
     }else if(kind==='resume-room'){
       await controller.resumeRoom(row,drafts.resumePassword);drafts.resumePassword='';
     }else if(kind==='delete-room'){
@@ -624,7 +624,7 @@ function boot(){
     if(!await controller.checkRoomAssets()&&controller.mapSync?.state!=='asset-error')
      notice='请打开联机对话并启用随包脚本和正则后再准备。';
    }
-   else if(action==='map-retry')controller.requestRoomMap();
+   else if(action==='map-retry')controller.prepareRoomMap();
    else if(action==='transcript-retry'){controller.transcriptError='';refreshLinkedChat();}
    else if(action==='resume-guest'){
     render();await controller.resumeGuest(drafts.resumePassword);drafts.resumePassword='';

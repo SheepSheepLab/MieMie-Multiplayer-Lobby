@@ -1,3 +1,4 @@
+import {readFiles} from './resource-files.mjs';
 import {PRODUCT_IDENTITY} from '../product.mjs';
 import {roomResources} from './room-session.mjs';
 import {activeRegexes,createRoomMapStore,resourceHash,fromBase64,toBase64,shareCard,sharePreset} from './room-map.mjs';
@@ -41,8 +42,12 @@ export function createTavernMapAdapter(host, context, helper) {
     return {spec,spec_version,data};
   }
 
+  let lastAvatar;
   async function readAvatar(avatar) {
-    const response = await host.fetch('/thumbnail?type=avatar&file=' + encodeURIComponent(avatar),{cache:'no-store'});
+    const response = await host.fetch('/thumbnail?type=avatar&file=' + encodeURIComponent(avatar),{
+      cache:'no-cache',headers:lastAvatar?.avatar===avatar&&lastAvatar.tag?{'If-None-Match':lastAvatar.tag}:{},
+    });
+    if(response.status===304&&lastAvatar?.avatar===avatar)return lastAvatar.data;
     if (!response.ok) throw Error('未能读取角色头像');
     // Some Tavern hosts return the full card PNG when thumbnail generation fails.
     // Strip embedded card metadata and hash the visible image only.
@@ -55,7 +60,8 @@ export function createTavernMapAdapter(host, context, helper) {
       canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
       const png = await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
       if (!png) throw Error('无法打包角色头像');
-      return toBase64(new Uint8Array(await png.arrayBuffer()));
+      const data=toBase64(new Uint8Array(await png.arrayBuffer()));
+      lastAvatar={avatar,tag:response.headers.get('etag'),data};return data;
     } finally {
       image.close();
     }
@@ -71,7 +77,11 @@ export function createTavernMapAdapter(host, context, helper) {
     const preset = presetName && helper.getPreset ? {name:presetName,data:sharePreset(helper.getPreset('in_use'))} : null;
     const [card,avatar,books] = await Promise.all([
       readCard(ref.avatar),readAvatar(ref.avatar),
-      Promise.all(names.map(async name => ({name,data:bookContent(await readBook(name))}))),
+      Promise.all(names.map(async name=>{
+        const book=context().loadWorldInfo?await context().loadWorldInfo(name):await readBook(name);
+        if(!book?.entries)throw Error('未能读取房间绑定的世界书「'+name+'」');
+        return {name,data:bookContent(book)};
+      })),
     ]);
     const c = context(), first = c.chat?.[0];
     if(c.characters?.[c.characterId]?.avatar!==ref.avatar || c.getCurrentChatId()!==ref.chatId) throw Error('房主已切换对话，请返回联机对话');
@@ -160,7 +170,7 @@ export function createTavernMapAdapter(host, context, helper) {
     c.updateMessageBlock(0,row);
     return c.saveChat();
   }
-  async function installRoomMap(map,hash,isCurrent,linked,choice) {
+  async function installRoomMap(map,hash,isCurrent,linked,choice,descriptor) {
     const resources=roomResources(map),key='isolated:'+map.roomId;
     const cached=await store.get(key),c=context();
     const cards=localCards(resources.character);
@@ -179,7 +189,7 @@ export function createTavernMapAdapter(host, context, helper) {
       await request('/api/chats/save',{...path,ch_name:resources.character,chat});
     }else if(prior[0]?.chat_metadata?.miemie_room_id!==map.roomId)throw Error('已有同名原生对话，已保留其内容');
     if(!isCurrent())throw Error('已退出房间');
-    await store.put(key,{hash,map,chatRef:ref,previous});
+    await store.put(key,{hash,...(descriptor?.format===3?{descriptor}:{map}),chatRef:ref,previous});
     if(!linked)await openRef(ref,isCurrent);
     const binding={...resources,hash,chatRef:ref,binding:ref.avatar+':'+ref.chatId};
     if(isCurrent()){
@@ -195,7 +205,7 @@ export function createTavernMapAdapter(host, context, helper) {
     const data=await (await request('/api/chats/get',{avatar_url:ref.avatar,file_name:ref.chatId})).json();
     if(data?.[0]?.chat_metadata?.miemie_room_id!==roomId||!isCurrent())return null;
     if(!linked)await openRef(ref,isCurrent);
-    return {...roomResources(saved.map),hash,chatRef:ref,binding:ref.avatar+':'+ref.chatId};
+    return {...roomResources(saved.descriptor?await readFiles(store,roomId,saved.descriptor,{current:isCurrent}):saved.map),hash,chatRef:ref,binding:ref.avatar+':'+ref.chatId};
   }
   async function leaveRoomChat(roomId){
     const saved=await store.get('isolated:'+roomId);

@@ -90,9 +90,11 @@ export function retainLocalScriptData(shared, local) {
   return result;
 }
 
+export function sharedRoomMap(map){return {...map,...(map.globalScripts?{globalScripts:sharedScripts(map.globalScripts)}:{}),...(map.globalRegexes ? {globalRegexes:activeRegexes(map.globalRegexes)} : {}),card:shareCard(map.card),
+    ...(map.preset ? {preset:{...map.preset,data:sharePreset(map.preset.data)}} : {})};}
+
 export async function encodeRoomMap(map) {
-  const bytes = encoder.encode(stableJSON({...map,...(map.globalScripts?{globalScripts:sharedScripts(map.globalScripts)}:{}),...(map.globalRegexes ? {globalRegexes:activeRegexes(map.globalRegexes)} : {}),card:shareCard(map.card),
-    ...(map.preset ? {preset:{...map.preset,data:sharePreset(map.preset.data)}} : {})}));
+  const bytes = encoder.encode(stableJSON(sharedRoomMap(map)));
   if (bytes.length > maxBytes) throw Error('地图包含的资源超过 16 MB，请缩小图片或移除过大的附件');
   const descriptor = {hash: await sha256(bytes), bytes: bytes.length};
   return {descriptor, data: toBase64(bytes)};
@@ -113,6 +115,10 @@ export async function decodeRoomMap(descriptor, data) {
   if (bytes.length !== descriptor.bytes || await sha256(bytes) !== descriptor.hash) throw Error('地图校验失败，请重新同步');
   const map = JSON.parse(decoder.decode(bytes), (key, value) =>
     ['__proto__', 'constructor', 'prototype'].includes(key) ? undefined : value);
+  return validateRoomMap(map);
+}
+
+export function validateRoomMap(map){
   if ((map?.globalRegexes !== undefined && !Array.isArray(map.globalRegexes)) || (map?.opening !== undefined && typeof map.opening !== 'string') || map?.schema !== 1 || !keyPattern.test(map.roomId) || !isRecord(map.card?.data)
       || typeof map.card.data.name !== 'string' || !map.card.data.name.trim()
       || map.card.data.name.length > 300 || typeof map.avatar !== 'string'
@@ -159,7 +165,10 @@ export function roomMapAssets(map) {
   visit(map.preset?.data.extensions?.tavern_helper?.scripts);
   const presetRules = map.preset?.data.extensions?.regex_scripts;
   const presetRegexes = Array.isArray(presetRules)?presetRules.length:0;
-  const embeddedCode = /<\s*(?:script|iframe|object|embed)\b|\bon\w+\s*=|javascript\s*:/i.test(JSON.stringify(map.card.data));
+  const codePattern=/<\s*(?:script|iframe|object|embed)\b|\bon\w+\s*=|javascript\s*:/i;
+  const hasCode=value=>typeof value==='string'?codePattern.test(value):
+    !!value&&typeof value==='object'&&Object.entries(value).some(([key,child])=>codePattern.test(key)||hasCode(child));
+  const embeddedCode=hasCode(map.card.data);
   return {scripts,regexCount,enableScripts:enableCharacterScripts,enableRegexes,
     ...(map.preset?{preset:map.preset.name,presetRegexes,enablePresetScripts:enableScripts,
       enablePresetRegexes:presetRegexes>0&&presetRules.some(regex=>regex?.enabled!==false&&regex?.disabled!==true)}:{}),
@@ -185,10 +194,16 @@ export function createRoomMapStore(indexedDB) {
       const transaction = db.transaction('maps', mode);
       const request = run(transaction.objectStore('maps'));
       transaction.oncomplete = () => resolve(request.result);
-      transaction.onabort = () => reject(transaction.error || Error('地图存储失败'));
+      transaction.onabort = () => reject(transaction.error?.name==='QuotaExceededError' ? Error('本机存储空间不足。请释放空间后重新同步，已下载的资源会保留。') : transaction.error || Error('地图存储失败'));
     });
   }
   return {
+    async roomAssetHashes(room){
+      const prefix='room-asset:'+room+':';
+      const keys=await access('readonly',store=>store.getAllKeys(IDBKeyRange.bound(prefix,prefix+'\uffff')));
+      return new Set(keys.map(k=>k.slice(prefix.length)));
+    },
+    has: async key => (await access('readonly', store => store.getKey(key))) !== undefined,
     get: key => access('readonly', store => store.get(key)),
     put: (key, value) => access('readwrite', store => store.put(value, key)),
     remove: key => access('readwrite', store => store.delete(key)),

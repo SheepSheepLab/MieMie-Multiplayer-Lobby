@@ -85,7 +85,7 @@ try {
       await page.waitForFunction(() => !!SillyTavern.getContext().powerUserSettings?.personas);
     }
     await ready();trace('Loaded '+origin);
-    await page.evaluate(async ({isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney}) => {
+    await page.evaluate(async ({isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney, largeRoom}) => {
       const st = await import('/script.js');
       const c = SillyTavern.getContext();
       if(isHost&&Array.isArray(c.extensionSettings.regex))c.extensionSettings.regex=c.extensionSettings.regex.filter(r=>!['本房间显示更新','成员显示冲突'].includes(r.scriptName));
@@ -142,6 +142,11 @@ try {
         await TavernHelper.createWorldbookEntries(book,[{
           name:'地图秘密',enabled:true,strategy:{type:'constant',keys:[]},content:'LOBBY_IMPORTED_WORLD_ENTRY_'+index,
         }]);
+        if(largeRoom&&index===0){
+          const data=new Uint8Array(48*1024),blocks=[];
+          for(let i=0;i<272;i++){crypto.getRandomValues(data);blocks.push(btoa(String.fromCharCode(...data)));}
+          await TavernHelper.createWorldbookEntries(book,[{name:'大型资源回归',enabled:false,content:blocks.join('')}]);
+        }
         await c.saveWorldInfo(book,await c.loadWorldInfo(book),true);
       }
       await TavernHelper.rebindCharWorldbooks('current',{primary:books[0],additional:[books[1]]});
@@ -172,7 +177,7 @@ try {
         engine.allowScopedScripts?.(SillyTavern.getContext().characters[index].avatar);
         engine.allowPresetScripts?.(engine.getCurrentPresetAPI(),fixturePreset);
       }
-    }, {isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney});
+    }, {isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney, largeRoom:process.env.MIEMIE_TEST_LARGE_ROOM==='1'});
     trace('Prepared fixture '+origin);
     const replaced=await page.evaluate(artifact=>{
       window.__lobbyBeforeAcceptanceInstall=window.__miemieMultiplayerLobbyV1;
@@ -299,7 +304,12 @@ try {
     const before=await state(),oldCache=await roomCache();trace('Checked original data');
     await guest.main.locator('[data-field="invite"]').fill(code);
     await guest.main.locator('[data-field="password"]').fill(fixturePassword);
-    await guest.click('join'); await guest.click('map-confirm');
+    await guest.click('join');
+    const approval=guest.main.locator('[data-act="map-confirm"]');
+    const failed=guest.main.locator('[data-act="map-retry"]');
+    await approval.or(failed).first().waitFor({timeout:process.env.MIEMIE_TEST_LARGE_ROOM==='1'?180000:30000});
+    assert.ok(await approval.isVisible(),await guest.main.innerText());
+    await approval.click();
     await guest.click('close');
     const story=guest.page.locator('#chat');
     await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_RENDERED/).waitFor();
