@@ -1,3 +1,4 @@
+import {GenerationError,httpStatus,providerFailure,providerFields} from './generation-errors.mjs';
 /** Multiplayer identity and output contracts. */
 export function validatePlayers(players) {
   if (!Array.isArray(players) || players.length < 2 || players.length > 4) {
@@ -32,22 +33,32 @@ export function participantContext(players) {
 }
 
 export function generationReply(raw) {
-  const timeout = () => new Error('房主的模型接口超时（524），本轮行动已保留。请检查房主的模型连接后重试本轮。');
-  if (typeof raw !== 'string' || !raw.trim()) {
-    if (raw?.status === 524 || raw?.error?.code === 524) throw timeout();
-    throw Error('房主的模型接口没有返回正文，本轮行动已保留。请查看酒馆的后端提示并重试本轮。');
+  const text=typeof raw==='string'?raw.trim():'';
+  let body=typeof raw==='object'?raw:null;
+  if(text.startsWith('{')){
+    try{body=JSON.parse(text);}catch{/* Ordinary text may start with a brace. */}
   }
-  const text = raw.trim();
-  if (text.startsWith('{')) {
-    let parsed;
-    try { parsed = JSON.parse(text); } catch { /* A regular reply can start with JSON. */ }
-    if (parsed?.error) {
-      if (Number(parsed.error.code??parsed.status)===524 || /\b524\b/.test(String(parsed.error.message??parsed.error))) throw timeout();
-      throw Error('房主的模型接口返回错误，本轮行动已保留。请查看酒馆的后端提示。');
+  if(body && (body.error || httpStatus(body) || body.promptFeedback || Array.isArray(body.choices) || Array.isArray(body.candidates))){
+    const failure=providerFailure(providerFields(body));
+    if(failure)throw failure;
+    const parts=body.candidates?.[0]?.content?.parts;
+    const content=body.choices?.[0]?.message?.content??(Array.isArray(parts)
+      ?parts.filter(part=>!part?.thought && typeof part?.text==='string').map(part=>part.text).join(''):null);
+    if(typeof content==='string' && content.trim())return content;
+    if(Array.isArray(content)){
+      const parts=content.filter(part=>part?.type==='text' && typeof part.text==='string').map(part=>part.text).join('');
+      if(parts.trim())return parts;
     }
+    if(Array.isArray(body.choices)||Array.isArray(body.candidates)||body.promptFeedback)
+      throw new GenerationError('没有正文','大厅没有收到可用的回复正文。');
   }
-  if (/^(?:error code:\s*524|524(?:\s+(?:timeout|a timeout occurred))?)$/i.test(text)
-      || /^(?:failed to generate chat completion|internal error: custom openai endpoint|custom openai endpoint failed)[^<>]{0,500}\b524\b/i.test(text)) throw timeout();
+  // Only recognize a complete error line; a story can quote an error or a number.
+  if(text && !/[<>\n]/.test(text) && text.length<300){
+    const code=httpStatus(text);
+    if(code)throw providerFailure({返回码:code});
+  }
+  if(raw!=null && typeof raw!=='string')throw new GenerationError('无法读取响应','酒馆助手返回了大厅无法读取的响应格式。');
+  if(!text)throw new GenerationError('没有正文','酒馆助手没有返回正文。');
   return raw;
 }
 
@@ -58,14 +69,16 @@ export function splitReply(reply, players) {
   const pattern = /<user([0-3])>\s*(<status>[\s\S]*?<\/status>)\s*<\/user\1>/g;
   const story = reply.replace(pattern, (block, number, status) => {
     const seat = Number(number);
-    if (!expected.has(seat) || statuses.has(seat)) throw new Error('状态栏席位错误或重复');
-    if (/<\/?user\d|<status>/i.test(status.slice(8, -9))) throw new Error('状态栏嵌套无效');
+    if (!expected.has(seat) || statuses.has(seat)) throw new GenerationError('状态栏席位错误',expected.has(seat)?'回复里重复出现 user'+seat+' 的状态栏。':'回复里出现了本轮未参与的 user'+seat+' 状态栏。');
+    if (/<\/?user\d|<status>/i.test(status.slice(8, -9))) throw new GenerationError('状态栏嵌套无效','回复中的状态栏标签嵌套无效。');
     statuses.set(seat, status);
     return '';
   });
   if (statuses.size !== ordered.length || /<\/?(?:status|user\d)(?:\s|>)/i.test(story)) {
     const missing = ordered.filter(p => !statuses.has(p.seat)).map(p => 'user' + p.seat);
-    throw new Error('模型已返回文本，' + (missing.length ? '缺少完整的 ' + missing.join('、') + ' 状态栏' : '状态栏标签未正确闭合') + '。本轮行动已保留，请房主重试');
+    if(!/<\/?(?:status|user\d)/i.test(reply))
+      throw new GenerationError('未识别到状态栏','本次生成未得到可分发的回合回复。大厅收到的文本中没有可识别的玩家状态栏，具体原因尚未确认。');
+    throw new GenerationError('状态栏校验失败',missing.length?'大厅收到的文本缺少完整的 '+missing.join('、')+' 状态栏。':'回复中有多余或未配对的状态栏标签。');
   }
   return {
     story: story.trim(),

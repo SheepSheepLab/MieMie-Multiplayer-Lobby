@@ -442,7 +442,7 @@ function boot(){
     const focused=actionPanel.contains(doc.activeElement)?doc.activeElement as HTMLElement:null;
     const action=focused?.dataset.act;
     const summary=focused?.matches('summary')?focused.parentElement?.dataset.detail:undefined;
-    const diagnosticButton=controller.mode==='host'&&controller.diagnostics.length?button('copy-diagnostic','复制失败诊断',controller.diagnostics.some(row=>row.TT日志==='读取中'),'mm-text-button'):'';
+    const diagnosticButton=controller.mode==='host'&&controller.diagnostics.length?button('copy-diagnostic','复制失败诊断',false,'mm-text-button'):'';
     const updated=paintRound(actionPanel,views.action(controller,!!busy,turn,alerts.storyUnread)+message(notice||controller.error||v.error)+diagnosticButton,'[data-action-history]');
     if(updated)syncActionToolGap();
     if(!openingFolded&&v.vote?.id&&v.vote.id!==expandedVote)actionPanel.querySelector<HTMLDetailsElement>('.mm-inline-round')!.open=true;

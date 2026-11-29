@@ -1,7 +1,7 @@
 # 咩咩联机大厅 / MieMie Multiplayer Lobby
 
 咩咩联机大厅是 2–4 人酒馆 AIRP 工具。由房主运行 AI，队友共享剧情并接收各自的状态栏。房间支持公开、暗行动与混合行动、队伍聊天及断线恢复。
-当前正式版本为 1.0.1，公开测试版本为 [1.1.3](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.1.3)。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
+当前正式版本为 1.0.1，公开测试版本为 [1.1.4](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.1.4)。唯一版本源为 package.json，构建器校验锁文件和 Manifest，并生成使用同一版本的脚本名称、文件名和 UI 标题。
 产品作者及生态发起人为 SheepSheep。SheepSheepLab 是官方开发、维护与发布命名空间。
 从 [1.0.1 正式版](https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby/releases/tag/v1.0.1) 下载 `MieMie-Multiplayer-Lobby-Extension-1.0.1.json`，在酒馆助手的全局脚本中导入并启用。已经使用咩咩 Hub 的玩家也可通过官方 GitHub 仓库安装或更新。
 
@@ -12,7 +12,9 @@
 
 ### 公开测试版的成员体验
 
-参加测试时，请房主和成员都更新到 1.1.3。通过咩咩 Hub 检查大厅更新，或下载公测附件 `MieMie-Multiplayer-Lobby-Extension-1.1.3.json` 并导入酒馆助手的全局脚本。
+参加测试时，请房主和成员都更新到 1.1.4。通过咩咩 Hub 检查大厅更新，或下载公测附件 `MieMie-Multiplayer-Lobby-Extension-1.1.4.json` 并导入酒馆助手的全局脚本。
+
+1.1.4 起，生成失败提示会结合本次请求的接口信息区分内容过滤、超时、长度限制和状态栏格式问题。界面与「复制失败诊断」使用同一判断结果。
 
 1.1.3 起，房主可在生成失败后点击回合行动区的「复制失败诊断」，将最近三次失败的脱敏记录发给开发者。请在退房或刷新页面前复制。
 
