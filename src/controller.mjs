@@ -1,3 +1,4 @@
+import {replySummary,failureKind} from './generation-diagnostics.mjs';
 import {writeFiles,readFiles,serveFileWindow} from './resource-files.mjs';
 import {sendAssetWindow,assembleRoomAssets} from './room-assets.mjs';
 import {roomInventory} from './sync-resources.mjs';
@@ -41,6 +42,7 @@ export class Controller {
   Object.assign(this,{storage,adapter,notify,transport,connections:new Map(),waiting:new Set(),requests:new Map(),pending:[],
    resultStreams:new WeakSet(),resultFrames:new WeakMap(),
    guestResume:createGuestResume(session),hostChatPaused:false,mode:'none',view:null,connected:false,closed:true,config:{},epoch:0,chatError:''});
+  this.diagnostics=[];
   this.library=roomLibrary(storage);this.presence=new Map();
   this.processors=createRoundProcessors(()=>{if(this.room)this.broadcast();});
   this.extensions=createLobbyExtensionApi(this);
@@ -1208,12 +1210,14 @@ export class Controller {
  }
  async generateAttempt(room,attempt){
   const reroll=room.state.generationKind==='reroll';
+  const diagnostic={start:Date.now()};
+  let stage='房主生成';
   this.broadcast();
   const current=()=>this.room===room&&!this.closed&&room.state.phase==='generating'&&room.state.attemptId===attempt;
   try{
    const state=reroll?{...room.state,results:room.state.results.slice(0,-1)}:room.state;
    let raw;
-   try{raw=await this.adapter.generate(state);}
+   try{raw=await this.adapter.generate(state,diagnostic);}
    catch(error){
     if(error?.status===524||error?.response?.status===524||/\b524\b/.test(String(error?.message??error)))generationReply({status:524});
     throw error;
@@ -1221,8 +1225,11 @@ export class Controller {
    if(!current())return;
    this.refreshHostChat();
    if(!current())return;
+   diagnostic.reply=replySummary(raw);
    generationReply(raw);
+   stage='状态栏校验';
    splitReply(raw,state.frozen.players);
+   stage='回合处理与写入';
    const processed=await this.processors.run(raw,reroll?room.state.round-1:room.state.round,attempt,
     reroll?'reroll':'round',room.state.disabledProcessors??[],()=>{if(current())this.broadcast();});
    if(!current())return;
@@ -1232,6 +1239,19 @@ export class Controller {
    if(!current())return;
    this.refreshHostChat();
    if(!current())return;
+   const end=Date.now();
+   const record={开始时间:new Date(diagnostic.start).toISOString(),耗时毫秒:end-diagnostic.start,
+    回合:reroll?room.state.round-1:room.state.round,席位:room.state.frozen?.players.map(p=>'user'+p.seat),
+    阶段:stage,提示类别:failureKind(e),环境:diagnostic.environment??null,请求:diagnostic.request??null,
+    大厅收到的正文:diagnostic.reply??null,TT日志:'读取中'};
+   this.diagnostics=[record,...this.diagnostics].slice(0,3);
+   const finishLog=summary=>{
+    record.TT日志=summary;
+    if(this.diagnostics.includes(record))this.emit();
+   };
+   const timer=setTimeout(()=>finishLog('日志读取超时'),2500);
+   Promise.resolve().then(()=>this.adapter.readDiagnosticLog?.(diagnostic.marker,diagnostic.start,end))
+    .then(log=>finishLog(log??'无可用日志接口'),()=>finishLog('日志不可读取')).finally(()=>clearTimeout(timer));
    room.fail(attempt,e.message);
   }
   this.broadcast();
@@ -1349,6 +1369,7 @@ export class Controller {
   this.presence.delete(row.id);this.emit();
  }
  close(){
+  this.diagnostics=[];
   this.inventoryWire=null;this.inventory=null;this.browsing=null;this.chatError='';
   this.resultCache=null;
   clearTimeout(this.gameTimer);this.gameRequest?.finish();this.gameRequest=null;

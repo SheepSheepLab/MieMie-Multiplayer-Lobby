@@ -367,6 +367,16 @@ try {
     const failure=await host.page.locator('.mm-inline-action').innerText();
     console.log('Model failure reported by lobby:',await host.page.locator('.mm-inline-action .mm-notice').innerText());
     assert.match(failure,/524|没有返回正文|后端|超时/);assert.doesNotMatch(failure,/状态栏数量或格式不完整/);
+    assert.equal(await guest.page.getByRole('button',{name:'复制失败诊断'}).count(),0);
+    await host.page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      writeText:async text=>{window.__copiedFailure=text;}
+    }}));
+    await host.page.getByRole('button',{name:'复制失败诊断'}).click();
+    const report=JSON.parse(await host.page.evaluate(()=>window.__copiedFailure));
+    assert.equal(report.最近失败.length,1);
+    assert.deepEqual(report.最近失败[0].席位,['user0','user1']);
+    assert.ok(report.最近失败[0].请求);
+    assert.ok(!JSON.stringify(report).includes(cardSecret));
     await host.page.getByText('重试这一轮',{exact:true}).click();await guest.page.waitForFunction(()=>{
       const c=SillyTavern.getContext(),rows=c.chat.filter(m=>m.extra?.miemie_lobby_result);
       const rendered=[...document.querySelectorAll('#chat > .mes[mesid] .mes_text')].filter(e=>e.innerText.includes('共同剧情测试'));

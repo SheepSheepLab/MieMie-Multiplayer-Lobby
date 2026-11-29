@@ -442,7 +442,8 @@ function boot(){
     const focused=actionPanel.contains(doc.activeElement)?doc.activeElement as HTMLElement:null;
     const action=focused?.dataset.act;
     const summary=focused?.matches('summary')?focused.parentElement?.dataset.detail:undefined;
-    const updated=paintRound(actionPanel,views.action(controller,!!busy,turn,alerts.storyUnread)+message(notice||controller.error||v.error),'[data-action-history]');
+    const diagnosticButton=controller.mode==='host'&&controller.diagnostics.length?button('copy-diagnostic','复制失败诊断',controller.diagnostics.some(row=>row.TT日志==='读取中'),'mm-text-button'):'';
+    const updated=paintRound(actionPanel,views.action(controller,!!busy,turn,alerts.storyUnread)+message(notice||controller.error||v.error)+diagnosticButton,'[data-action-history]');
     if(updated)syncActionToolGap();
     if(!openingFolded&&v.vote?.id&&v.vote.id!==expandedVote)actionPanel.querySelector<HTMLDetailsElement>('.mm-inline-round')!.open=true;
     expandedVote=v.vote?.id;
@@ -647,6 +648,11 @@ function boot(){
      });
     }
     drafts.password='';
+   }
+   else if(action==='copy-diagnostic'&&controller.mode==='host'){
+    const report=JSON.stringify({联机大厅:PRODUCT.version,最近失败:controller.diagnostics},null,2);
+    try{await host.navigator.clipboard.writeText(report);notice='诊断已复制，可以发给开发者';}
+    catch{host.prompt('请复制以下诊断发给开发者',report);}
    }
    else if(action==='copy'||action==='copy-full'){await host.navigator.clipboard.writeText(action==='copy-full'?controller.invite:controller.roomCode||controller.invite);notice=action==='copy-full'?'完整邀请已复制（不含密码）':'房间邀请已复制';}
    else if(action.startsWith('lock:')){const seat=Number(action.split(':')[1]);controller.lock(seat,!controller.view.lockedSeats?.[seat]);}
