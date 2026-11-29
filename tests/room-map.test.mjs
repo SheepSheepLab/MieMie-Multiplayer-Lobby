@@ -50,7 +50,8 @@ test('建房和恢复旧存档时排除随卡、随预设脚本变量，更新�
   let saved=JSON.stringify({state:room.state,key:{peerId:'mock'},protocol:'short'});
   const records=new Map([['host:'+room.state.id,legacy]]);
   const mapStore={get:async key=>records.get(key),put:async (key,value)=>records.set(key,value),remove:async key=>records.delete(key)};
-  const storage={getItem:()=>saved,setItem:(_key,value)=>{saved=value;}};
+  const preferences=new Map([['mm-lobby-host-v1',saved]]);
+  const storage={getItem:key=>preferences.get(key),setItem:(key,value)=>preferences.set(key,value),removeItem:key=>preferences.delete(key)};
   const controller=new Controller(storage,{mapStore,cancel(){}},()=>{},{openPeer:async()=>{
    assert.ok(records.has('host:'+room.state.id+':'+wire.descriptor.hash));
    return Object.assign(new EventEmitter(),{destroy(){}});
@@ -58,7 +59,7 @@ test('建房和恢复旧存档时排除随卡、随预设脚本变量，更新�
   try{
    await controller.host(null,null,true);
    assert.equal(controller.mapWire.descriptor.hash,wire.descriptor.hash);
-   assert.equal(JSON.parse(saved).state.mapDescriptor.hash,wire.descriptor.hash);
+   assert.equal(JSON.parse(storage.getItem('mm-lobby-host-v1')).state.mapDescriptor.hash,wire.descriptor.hash);
    assert.equal(records.has('host:'+room.state.id),false);
   }finally{controller.close();}
 });

@@ -1,3 +1,6 @@
+import {indexRoomAssets,sendAssetWindow,assembleRoomAssets} from './room-assets.mjs';
+import {roomInventory} from './sync-resources.mjs';
+import {roomLibrary,answerPresence,checkPresence} from './room-library.mjs';
 import {Room,uuid,chatMessageText} from './room.mjs';
 import {prepareActionSegments,privateActionMode} from './action-segments.mjs';
 import {createGuestResume} from './guest-resume.mjs';
@@ -6,7 +9,7 @@ import {identity,inviteFor,openPeer,listen,connect,secret,parseInvite} from './t
 import {allocatePeer,peerIdFor,listenShort,connectShort} from './short-transport.mjs';
 import {parseShort,fingerprint,passwordKey,nonce} from './short-auth.mjs';
 import {createRoundProcessors} from './round-processors.mjs';
-import {splitReply} from './context.mjs';
+import {generationReply,splitReply} from './context.mjs';
 import {createLobbyExtensionApi} from './extension-api.mjs';
 import {createScriptSync,scriptSyncProtocol} from './script-sync.mjs';
 import {attachmentPath,createSharedAttachments,MAX_ROOM_ATTACHMENT_BYTES} from './shared-attachments.mjs';
@@ -18,7 +21,7 @@ const mapFirstChunkMs=60000;
 const mapIdleMs=30000;
 const mapDownloadMs=600000;
 const hostMapKey=(id,hash)=>'host:'+id+(hash?':'+hash:'');
-const mapProgress=sync=>Math.floor(sync.parts.length/sync.total*100);
+const mapProgress=sync=>Math.min(100,Math.floor((sync.receivedBytes!==undefined?sync.receivedBytes/sync.descriptor.bytes:sync.parts.length/sync.total)*100));
 const maxJsonFrameBytes=16300;
 const countdownDuration=15000;
 const frameEncoder=new TextEncoder();
@@ -37,6 +40,7 @@ export class Controller {
   Object.assign(this,{storage,adapter,notify,transport,connections:new Map(),waiting:new Set(),requests:new Map(),pending:[],
    resultStreams:new WeakSet(),resultFrames:new WeakMap(),
    guestResume:createGuestResume(session),hostChatPaused:false,mode:'none',view:null,connected:false,closed:true,config:{},epoch:0,chatError:''});
+  this.library=roomLibrary(storage);this.presence=new Map();
   this.processors=createRoundProcessors(()=>{if(this.room)this.broadcast();});
   this.extensions=createLobbyExtensionApi(this);
   this.scriptSync=createScriptSync(this);
@@ -59,51 +63,91 @@ export class Controller {
   }catch{return null;}
  }
  namespace(){return JSON.stringify([this.config.host||'0.peerjs.com',this.config.port||443,this.config.path||'/']);}
- save(){this.storage.setItem(hostSaveKey,JSON.stringify({state:this.room.state,key:this.key,invite:this.invite,protocol:this.protocol,roomCode:this.roomCode,network:this.config}));}
+ save(){this.library.saveHost({state:this.room.state,key:this.key,invite:this.invite,protocol:this.protocol,roomCode:this.roomCode,network:this.config});}
  async host(profile,title,restore=false,actionVisibility='public',access={}){
   this.close();this.closed=false;this.mode='host';this.error='';this.roomCode=null;
-  const epoch=this.epoch,current=()=>!this.closed&&this.epoch===epoch;let peer,stagedMapKey,replacedLegacyMap,committedMap=false;
+  const epoch=this.epoch,current=()=>!this.closed&&this.epoch===epoch;let peer,stagedMapKey,replacedLegacyMap,createdChat,committedMap=false;
   try{
-   let room,key,invite,protocol,roomCode=null,mapWire=null;
+   let room,key,invite,protocol,roomCode=null,mapWire=null,inventory=null;
    let network=this.config;
    if(restore){
-    const saved=JSON.parse(this.storage.getItem(hostSaveKey)||'null');
+    const saved=this.library.host(access.roomId);
     if(!saved)throw Error('没有可恢复的房间');
     if(saved.state.phase==='ended')throw Error('这个房间已经结束');
     if(saved.lease)throw Error('旧目录测试房间不支持直接迁移，请新建房间');
     room=Room.restore(saved.state);
     ({key,invite}=saved);
     protocol=saved.protocol||'legacy';roomCode=saved.roomCode||null;network=saved.network??network;
-    if(room.state.mapDescriptor){
-     const descriptor=room.state.mapDescriptor;
-     const oldKey=hostMapKey(room.state.id);
+    let storedMap;
+    const descriptor=room.state.mapDescriptor;
+    const oldKey=hostMapKey(room.state.id);
+    if(descriptor){
      const savedMap=await this.adapter.mapStore.get(hostMapKey(room.state.id,descriptor.hash))??await this.adapter.mapStore.get(oldKey);
      if(!current())return;
      if(savedMap?.descriptor.hash!==descriptor.hash)throw Error('本地地图存档已丢失，请重新建房');
-     const map=await decodeRoomMap(descriptor,savedMap.data);
-     if(map.roomId!==room.state.id)throw Error('本地地图与房间存档不匹配');
-     mapWire=await encodeRoomMap(map);
-     mapWire.descriptor.resources=describeRoomMap(map);
+     storedMap=await decodeRoomMap(descriptor,savedMap.data);
+     if(storedMap.roomId!==room.state.id)throw Error('本地地图与房间存档不匹配');
+    }
+    // Old host saves reference a personal chat. Reserve the room number before
+    // copying that chat, and persist the new binding only after the map is ready.
+    if(room.state.chatRef&&!room.state.originChat&&this.adapter.createHostChat){
+     peer=await this.transport.openPeer(key.peerId,network,8);
      if(!current())return;
-     if(mapWire.descriptor.hash!==descriptor.hash){
+     await this.adapter.openLinkedChat(room.state,current);
+     if(!current())return;
+     const origin={...room.state.chatRef};
+     const ref=await this.adapter.createHostChat(room.state.id,origin,'private',current);
+     createdChat={id:room.state.id,origin,ref};
+     if(!current())return;
+     Object.assign(room.state,this.adapter.hostChat(),{originChat:origin});
+     storedMap=await this.adapter.captureRoomMap(room.state.id,ref);
+     if(!current())return;
+    }
+    if(storedMap){
+     mapWire=await encodeRoomMap(storedMap);
+     if(this.adapter.createHostChat)await indexRoomAssets(mapWire);
+     mapWire.descriptor.resources=describeRoomMap(storedMap);
+     inventory=await this.updateInventory(await decodeRoomMap(mapWire.descriptor,mapWire.data));
+     if(!current())return;
+     if(mapWire.descriptor.hash!==descriptor?.hash){
       stagedMapKey=hostMapKey(room.state.id,mapWire.descriptor.hash);
       await this.adapter.mapStore.put(stagedMapKey,mapWire);
       replacedLegacyMap=oldKey;
-      room.state.mapDescriptor=mapWire.descriptor;
      }
+     room.state.mapDescriptor=mapWire.descriptor;
      if(!current())return;
     }
-    peer=await this.transport.openPeer(key.peerId,network,8);
+    if(!peer){
+     peer=await this.transport.openPeer(key.peerId,network,8);
+     if(current()&&room.state.chatRef&&this.adapter.openLinkedChat)await this.adapter.openLinkedChat(room.state,current);
+    }
    }
    else{
-    const chat=this.adapter.hostChat();
+    let chat=this.adapter.hostChat();
     protocol=access.mode==='long'?'legacy':'short';if(protocol==='legacy'&&access.password)throw Error('密码功能需要 6 位房间号模式');key=await this.transport.identity();if(!current())return;
     room=Room.create(profile,secret(),title,actionVisibility,access.scene);
+    if(protocol==='short'){
+     if(access.password){const salt=nonce();key.password={salt,key:await passwordKey(access.password,salt)};if(!current())return;}
+     const allocated=await this.transport.allocatePeer(this.config);peer=allocated.peer;if(!current()){peer.destroy();return;}
+     roomCode=allocated.code;key.peerId=peerIdFor(roomCode);invite=`MM3.${roomCode}.${await fingerprint(key.publicKey)}`;
+    }else{invite=await inviteFor(key);if(!current())return;peer=await this.transport.openPeer(key.peerId,this.config);}
+    if(!current()){peer?.destroy();return;}
+    if(chat.chatRef&&!this.adapter.matchesChat(chat))throw Error(returnToChat);
+    if(chat.chatRef&&this.adapter.createHostChat){
+     room.state.originChat={...chat.chatRef};
+     const origin=chat.chatRef;
+     const ref=await this.adapter.createHostChat(room.state.id,origin,access.historyMode,current);
+     createdChat={id:room.state.id,origin,ref};
+     if(!current())return;
+     chat=this.adapter.hostChat();
+    }
     Object.assign(room.state,chat);
     if(chat.chatRef){
      const map=await this.adapter.captureRoomMap(room.state.id,chat.chatRef);
      mapWire=await encodeRoomMap(map);
+     if(this.adapter.createHostChat)await indexRoomAssets(mapWire);
      mapWire.descriptor.resources=describeRoomMap(map);
+     inventory=await this.updateInventory(await decodeRoomMap(mapWire.descriptor,mapWire.data));
      if(!current())return;
      if(!this.adapter.matchesChat(chat))throw Error(returnToChat);
      stagedMapKey=hostMapKey(room.state.id,mapWire.descriptor.hash);
@@ -111,14 +155,10 @@ export class Controller {
      if(!current())return;
      room.state.mapDescriptor=mapWire.descriptor;
     }
-    if(protocol==='short'){
-     if(access.password){const salt=nonce();key.password={salt,key:await passwordKey(access.password,salt)};if(!current())return;}
-     const allocated=await this.transport.allocatePeer(this.config);peer=allocated.peer;if(!current()){peer.destroy();return;}
-     roomCode=allocated.code;key.peerId=peerIdFor(roomCode);invite=`MM3.${roomCode}.${await fingerprint(key.publicKey)}`;
-    }else{invite=await inviteFor(key);if(!current())return;peer=await this.transport.openPeer(key.peerId,this.config);}
+
    }
    if(!current()){peer?.destroy();return;}
-   Object.assign(this,{room,key,invite,protocol,roomCode,peer,config:network,mapWire,installedPlayers:new WeakSet(),chatStreams:new WeakSet(),
+   Object.assign(this,{room,key,invite,protocol,roomCode,peer,config:network,mapWire,inventory,installedPlayers:new WeakSet(),chatStreams:new WeakSet(),
     chatSnapshotSent:new WeakSet(),votePeers:new WeakSet(),privateActionPeers:new WeakSet(),branchAcks:new WeakMap(),branchFloors:[],scripts:[],
     attachmentPeers:new WeakSet(),attachmentReceipts:new WeakMap(),floorReceipts:new WeakMap(),nativePending:new Map(),
     gamePeers:new WeakSet(),gameFrames:new WeakMap(),gameRestoring:restore});
@@ -129,7 +169,7 @@ export class Controller {
     void this.refreshRoomMap().catch(()=>{});
     this.scheduleNativeSync();
    },8000);
-   (protocol==='short'?listenShort:listen)(peer,key,{connected:c=>{
+   (protocol==='short'?listenShort:listen)(peer,key,{presence:m=>answerPresence(m,room.state.id,current()&&room.state.phase!=='ended'&&this.adapter.matchesChat?.(room.state)!==false,key),connected:c=>{
     if(!current()){c.close();return;}
     this.waiting.add(c);c.send(this.seatSnapshot());
    },message:(c,m)=>{if(current())return this.receive(c,m);},closed:c=>{if(!current())return;this.scriptSync.disconnected(c);const id=this.connections.get(c);this.connections.delete(c);this.waiting.delete(c);this.pending=this.pending.filter(p=>p.conn!==c);if(id&&!Array.from(this.connections.values()).includes(id)&&room.state.players.some(p=>p?.id===id)){room.disconnect(id);this.broadcast();}}});
@@ -137,7 +177,18 @@ export class Controller {
    peer.on('open',()=>{if(current()){this.connected=true;this.error='';this.broadcast();}});
    peer.on('error',e=>{if(!current())return;this.error=e.type==='unavailable-id'?'房间号被占用，不能冒充原房间恢复；请新建房间':e.message;this.emit();});this.connected=true;this.broadcast();
   }catch(e){peer?.destroy();if(!current())return;this.close();this.error=e.message;this.emit();throw e;}
-  finally{if(stagedMapKey&&!committedMap)void this.adapter.mapStore.remove(stagedMapKey).catch(()=>{});}
+  finally{
+   if(!committedMap){
+    peer?.destroy();
+    if(stagedMapKey)await this.adapter.mapStore.remove(stagedMapKey);
+    if(createdChat){
+     const {id,origin,ref}=createdChat;
+     if(this.adapter.matchesChat({chatRef:ref}))await this.adapter.openLinkedChat({chatRef:origin},()=>this.closed||current());
+     await this.adapter.deleteRoomChats(id,ref);
+     await this.adapter.mapStore.remove('inventory:'+id);
+    }
+   }
+  }
  }
 
  async join(invite,profile,seat,access={}){
@@ -178,9 +229,12 @@ export class Controller {
    if(this.closed||this.epoch!==epoch){connection.close();return;}this.connection=connection;this.connected=true;this.error='';this.resend=true;
    let sent=false,timer;
    sendJoin=()=>{
+    if(this.expectedRoom&&initialSeats?.roomId&&(initialSeats.roomId!==this.expectedRoom||initialSeats.accepting===false)){
+     this.close();this.error='主机暂时无法接受本房间的重连';this.emit();return;
+    }
     if(sent||this.epoch!==epoch||!connection.open)return;
     sent=true;clearTimeout(timer);
-    const request={type:'join',profile:this.profile,token:this.token,mapProtocol:1,mapSyncVersion:2,chatStream:1,resultStream:1,voteProtocol:1,collaborationProtocol:1,scriptSyncProtocol,mixedActions:1,privateActions:1,gameProtocol};
+    const request={type:'join',expectedRoom:this.expectedRoom,profile:this.profile,token:this.token,mapProtocol:1,mapSyncVersion:2,roomIsolation:1,chatStream:1,resultStream:1,voteProtocol:1,collaborationProtocol:1,scriptSyncProtocol,mixedActions:1,privateActions:1,gameProtocol};
     // Hosts before 0.6.1 still require a seat hint from their authenticated snapshot.
     if(!initialSeats?.autoSeat){
      const first=initialSeats?.seats?.findIndex((slot,index)=>index>0&&!slot);
@@ -204,7 +258,9 @@ export class Controller {
   const seat=this.view.players.findIndex(p=>p?.id===this.myId);
   if(seat<1||this.leaving)return;
   const invite=this.protocol==='short'?`MM3.${this.roomCode}.${this.access.fingerprint}`:this.invite;
-  this.guestResume.set({invite,roomId:this.view.id,seat,profile:this.profile,network:this.config,needsPassword:!!this.access.passwordKey});
+  const saved={invite,roomId:this.view.id,seat,profile:this.profile,network:this.config,needsPassword:!!this.access.passwordKey};
+  this.guestResume.set(saved);
+  this.library.remember({...saved,tokenKey:this.guestTokenKey,id:this.view.id,title:this.view.title,role:'guest',ended:this.view.phase==='ended'});
  }
  guestReceive(m){
   if(this.leaving){
@@ -214,7 +270,7 @@ export class Controller {
   if(this.scriptSync.receiveGuest(m))return;
   if(m.type==='kicked'){
    if(this.guestTokenKey&&this.storage.getItem(this.guestTokenKey)===this.token)this.storage.removeItem(this.guestTokenKey);
-   this.guestResume.clear();
+   this.forgetGuestRoom();
    if(this.retryRevokedJoin&&!this.view){
     this.retryRevokedJoin=false;
     this.error='旧凭据已失效，正在重新申请入房…';
@@ -265,7 +321,7 @@ export class Controller {
   }
   if(m.type==='state'){
    if(this.expectedRoom&&m.view.id!==this.expectedRoom){
-    this.guestResume.clear();this.close();this.error='原房间已变更，请确认新的邀请';this.emit();return;
+    this.forgetGuestRoom();this.close();this.error='原房间已变更，请确认新的邀请';this.emit();return;
    }
    this.error='';
    this.retryRevokedJoin=false;
@@ -289,7 +345,7 @@ export class Controller {
     this.scriptSync.syncView();
    }
    if(this.view.phase==='ended'){
-    this.guestResume.clear();this.close();this.error='房主已结束联机，本地房间记录已清空';
+    this.rememberGuest();this.forgetGuestRoom();this.close();this.error='房主已结束联机，本地资源已保留';
    }else{
     this.expectedRoom=this.view.id;
     if(this.resend){
@@ -316,6 +372,7 @@ export class Controller {
    this.emit('chat');
    return;
   }
+  else if(m.type==='asset-chunk'){this.mapSync?.acceptChunk?.(m);return;}
   else if(m.type==='map-chunk'){void this.receiveMapChunk(m);return;}
   else if(m.type==='attachment-chunk'||m.type==='attachment-error'){void this.attachments.receive(m);return;}
   else if(m.type==='seats'){this.seats=m.seats;this.seatPhase=m.phase;}
@@ -327,6 +384,7 @@ export class Controller {
   clearTimeout(sync?.totalTimer);
  }
  resetMapSync(){
+  this.mapSync?.cancelAsset?.();
   this.stopMapDownload(this.mapSync);
   this.mapSync=null;
  }
@@ -336,18 +394,22 @@ export class Controller {
   if(!this.adapter.verifyRoomMap){this.requestRoomMap();return;}
   this.resetMapSync();
   const sync=this.mapSync={state:'checking',descriptor,roomId:this.view.id};
-  const current=()=>this.mapSync===sync&&!this.closed&&this.view?.id===sync.roomId&&this.view.map?.hash===descriptor.hash;
+  const current=()=>this.mapSync===sync&&!this.closed&&!this.leaving&&this.view?.id===sync.roomId&&this.view.map?.hash===descriptor.hash;
   void (async()=>{
    try{
     const branch=await this.adapter.mapStore.get('guest-branch:'+sync.roomId);
-    if(current()&&branch?.binding&&!this.mapChat){
+    if(current()&&branch?.binding&&(!this.adapter.forgetRoom||branch.binding.isolated)&&!this.mapChat){
      this.mapChat=branch.binding;this.appliedBranch=branch.id;
     }
-    const allowed=await this.adapter.mapStore.get('installed:'+descriptor.hash);
+    const isolated=!!this.adapter.forgetRoom;
+    const allowed=isolated||await this.adapter.mapStore.get('installed:'+descriptor.hash);
     if(current()&&allowed){
      const binding=await this.adapter.verifyRoomMap(sync.roomId,descriptor.hash,current,this.mapChat);
      if(current()&&binding){
-      this.mapChat=binding;sync.assets=allowed;sync.state='enable-assets';await this.checkRoomAssets();this.emit();return;
+      const groups=await this.adapter.mapStore.get('inventory:'+sync.roomId);
+      if(!current())return;
+      this.inventory=groups;
+      this.mapChat=binding;sync.assets=binding.assets??allowed;sync.state='enable-assets';await this.checkRoomAssets();this.emit();return;
      }
     }
     if(current()&&descriptor.resources&&this.adapter.findLocalRoomMap){
@@ -355,8 +417,45 @@ export class Controller {
      if(current()&&map){sync.state='verifying';await this.acceptRoomMap(sync,map);return;}
     }
    }catch{/* A missing or stale local map is repaired by the transfer. */}
+   if(current()&&descriptor.assetIndex&&this.adapter.mapStore){
+    try{
+     sync.state='downloading';sync.receivedBytes=0;sync.parts=[];sync.total=validateMapDescriptor(descriptor);this.emit();
+     const map=await assembleRoomAssets(this.adapter.mapStore,sync,(part,onChunk)=>this.fetchRoomAsset(sync,part,onChunk),current,(bytes,total)=>{
+      if(!current())return;
+      sync.receivedBytes=bytes;sync.resourceBytes=total;this.notify(this,'map-progress');
+     });
+     if(current()){sync.state='verifying';await this.acceptRoomMap(sync,map);}
+    }catch(error){if(current())this.failMap(sync,error.message);}
+    return;
+   }
    if(current())this.requestRoomMap();
   })();
+ }
+ fetchRoomAsset(sync,part,onChunk){
+  const count=validateMapDescriptor(part),transferId=uuid(),chunks=[];
+  return new Promise((resolve,reject)=>{
+   let timer;
+   const finish=(fn,value)=>{
+    clearTimeout(timer);delete sync.cancelAsset;delete sync.acceptChunk;fn(value);
+   };
+   const request=()=>{
+    clearTimeout(timer);
+    timer=setTimeout(()=>finish(reject,Error('房间资源下载超时')),mapIdleMs);
+    this.connection.send({type:'asset-window',map:sync.descriptor.hash,hash:part.hash,transferId,start:chunks.length});
+   };
+   sync.cancelAsset=()=>finish(reject,Error('已切换联机房间'));
+   sync.acceptChunk=m=>{
+    if(m.transferId!==transferId||m.hash!==part.hash)return;
+    if(m.index!==chunks.length||typeof m.data!=='string'||m.data.length>MAP_CHUNK_SIZE){
+     finish(reject,Error('资源分片无效'));return;
+    }
+    chunks.push(m.data);
+    onChunk?.(Math.min(part.bytes,Math.floor(((chunks.length-1)*MAP_CHUNK_SIZE+m.data.length)*3/4)));
+    if(chunks.length===count)finish(resolve,chunks.join(''));
+    else if(chunks.length%MAP_CHUNK_WINDOW===0)request();
+   };
+   request();
+  });
  }
  requestRoomMap(){
   if(!this.view?.map||!this.connection?.open)return;
@@ -410,21 +509,31 @@ export class Controller {
  async acceptRoomMap(sync,map){
   if(map.roomId!==sync.roomId)throw Error('地图属于另一个房间');
   sync.map=map;sync.assets=roomMapAssets(map);
-  if(sync.assets.requiresConsent&&!await this.adapter.mapStore.get('allow:'+sync.descriptor.hash)){
+  let confirm;
+  if(this.adapter.forgetRoom){
+   const cached=this.mapChat??await this.adapter.mapStore.get('isolated:'+sync.roomId);
+   confirm=!cached?.chatRef;
+  }else{
+   confirm=sync.assets.requiresConsent&&!await this.adapter.mapStore.get('allow:'+sync.descriptor.hash);
+  }
+  if(confirm){
    if(this.mapSync===sync){sync.state='confirm';this.emit();}
   }else if(this.mapSync===sync)await this.installRoomMap();
  }
- async installRoomMap(){
+ async installRoomMap(choice){
   const sync=this.mapSync;
   if(!sync?.map||!['confirm','verifying'].includes(sync.state))return;
-  const current=()=>this.mapSync===sync&&!this.closed&&this.view?.id===sync.roomId;
+  const current=()=>this.mapSync===sync&&!this.closed&&!this.leaving&&this.view?.id===sync.roomId;
   sync.state='installing';this.emit();
   try{
-   const binding=await this.adapter.installRoomMap(sync.map,sync.descriptor.hash,current,this.mapChat);
+   const binding=await this.adapter.installRoomMap(sync.map,sync.descriptor.hash,current,this.mapChat,choice);
    if(!current())return;
-   if(sync.assets.requiresConsent)await this.adapter.mapStore.put('allow:'+sync.descriptor.hash,true);
-   if(this.adapter.verifyRoomMap)await this.adapter.mapStore.put('installed:'+sync.descriptor.hash,sync.assets);
+   if(!binding.isolated&&sync.assets.requiresConsent)await this.adapter.mapStore.put('allow:'+sync.descriptor.hash,true);
+   if(!binding.isolated&&this.adapter.verifyRoomMap)await this.adapter.mapStore.put('installed:'+sync.descriptor.hash,sync.assets);
    if(!current())return;
+   const inventory=await this.updateInventory(sync.map);
+   if(!current())return;
+   this.inventory=inventory;
    this.mapChat=binding;
    sync.state='enable-assets';sync.map=null;
    if(this.view.map?.hash!==sync.descriptor.hash)this.prepareRoomMap();
@@ -435,8 +544,8 @@ export class Controller {
  async checkRoomAssets(){
   const sync=this.mapSync,binding=this.mapChat;
   if(sync?.state==='refreshing-assets'||sync?.state==='ready')return true;
-  const current=()=>this.mapSync===sync&&!this.closed&&this.view?.id===sync.roomId
-   &&this.view?.map?.hash===sync.descriptor.hash&&this.adapter.matchesChat?.(binding)!==false;
+  const current=()=>this.mapSync===sync&&!this.closed&&!this.leaving&&this.view?.id===sync.roomId
+   &&this.view?.map?.hash===sync.descriptor.hash&&(binding?.isolated||this.adapter.matchesChat?.(binding)!==false);
   if(!['enable-assets','asset-error'].includes(sync?.state)||!binding||!current()||!this.adapter.roomAssetsEnabled(binding,sync.assets))return false;
   if(this.adapter.redrawRoomRegexes&&(sync.assets.enableRegexes||sync.assets.enablePresetRegexes)){
    sync.state='refreshing-assets';sync.error='';this.emit();
@@ -533,9 +642,16 @@ export class Controller {
    }
   }
  }
+ forgetGuestRoom(){
+  this.resetMapSync();
+  this.attachments.reset(true);
+  this.guestResume.clear();
+  const roomId=this.view?.id??this.expectedRoom;
+  if(roomId && this.adapter.leaveRoomChat)void this.adapter.leaveRoomChat(roomId).catch(error=>console.warn('[咩咩联机大厅] 清理房间缓存失败',error));
+ }
  async leave(){
   if(this.leaving||this.mode!=='guest')return;
-  this.guestResume.clear();
+  this.forgetGuestRoom();
   const connection=this.connection;
   if(!this.view||!this.connected||!connection?.open){this.close();return;}
   const requestId=uuid();
@@ -553,7 +669,10 @@ export class Controller {
  receive(conn,m){
   const id=this.connections.get(conn);
   if(m.type==='join'||m.type==='takeover'){
+   if(m.expectedRoom&&(m.expectedRoom!==this.room.state.id||this.hostChatPaused||this.room.state.phase==='ended'))
+    throw Error('主机暂时无法接受本房间的重连');
    if(privateActionMode(this.room.state.actionVisibility)&&m.privateActions!==1)throw Error('请更新联机大厅后加入暗行动或混合行动房间');
+   if(this.mapWire&&this.adapter.forgetRoom&&m.roomIsolation!==1)throw Error('这个房间使用隔离对话，请先更新成员端的咩咩联机大厅。');
    if(this.mapWire&&(m.mapSyncVersion!==2||m.collaborationProtocol!==1))throw Error('新版地图房间需要咩咩联机大厅 0.9.0 或更新版本');
    if(typeof m.token!=='string'||!/^[\w-]{32}$/.test(m.token))throw Error('重连凭据无效');
    if(this.room.state.revokedTokens?.includes(m.token)){conn.send({type:'kicked'});setTimeout(()=>conn.close(),100);return;}
@@ -578,6 +697,7 @@ export class Controller {
    conn.send({type:'ack',requestId:m.requestId});
    return;
   }
+  if(m.type==='asset-window'&&this.mapWire){sendAssetWindow(this.mapWire,conn,m);return;}
   if(m.type==='map-window'){
    if(!this.mapWire||!Number.isSafeInteger(m.start)||m.start<0||m.start%MAP_CHUNK_WINDOW!==0)throw Error('无效的地图分片请求');
    const {data,descriptor}=this.mapWire;
@@ -683,9 +803,9 @@ export class Controller {
  }
  kick(seat){this.requireHost();const id=this.room.kick(seat);for(const [conn,player]of this.connections)if(player===id){this.connections.delete(conn);conn.send({type:'kicked'});setTimeout(()=>conn.close(),150);}this.broadcast();}
  skip(seat){this.requireHost();const p=this.room.state.players[seat];if(!p||p.online||seat===0)throw Error('只能跳过离线队友');this.room.action(p.id,{id:uuid(),round:this.room.state.round},true);this.broadcast();}
- requestTakeover(seat){if(!this.connection?.open)throw Error('请先连接房间');this.connection.send({type:'takeover',seat,token:this.token,mapProtocol:1,mapSyncVersion:2,chatStream:1,resultStream:1,voteProtocol:1,collaborationProtocol:1,scriptSyncProtocol,mixedActions:1,privateActions:1,gameProtocol});this.error='已申请接管，等待房主批准';this.emit();}
+ requestTakeover(seat){if(!this.connection?.open)throw Error('请先连接房间');this.connection.send({type:'takeover',seat,token:this.token,mapProtocol:1,mapSyncVersion:2,roomIsolation:1,chatStream:1,resultStream:1,voteProtocol:1,collaborationProtocol:1,scriptSyncProtocol,mixedActions:1,privateActions:1,gameProtocol});this.error='已申请接管，等待房主批准';this.emit();}
  approve(index){this.requireHost();const p=this.pending[index];if(!p?.conn.open)throw Error('申请者已离线');const id=this.room.takeover(p.seat,p.token);this.waiting.delete(p.conn);this.connections.set(p.conn,id);this.pending.splice(index,1);this.broadcast();}
- seatSnapshot(){return {type:'seats',seats:this.room.seats(),autoSeat:true,phase:this.room.state.phase};}
+ seatSnapshot(){return {type:'seats',roomId:this.room.state.id,accepting:!this.hostChatPaused&&this.room.state.phase!=='ended',seats:this.room.seats(),autoSeat:true,phase:this.room.state.phase};}
  mapsReady(includeOffline=true){
   return !this.mapWire||this.room.state.players.filter(p=>p?.seat>0&&(includeOffline||p.online)).every(p=>
    [...this.connections].some(([conn,id])=>id===p.id&&conn.open&&this.installedPlayers.has(conn)));
@@ -917,14 +1037,21 @@ export class Controller {
      if(scriptsChanged){room.change(()=>{});this.broadcast();}
      return;
     }
+    if(this.adapter.createHostChat)await indexRoomAssets(updated);
+    if(!current())return;
     const key=hostMapKey(room.state.id,updated.descriptor.hash);
     await this.adapter.mapStore.put(key,updated);
     if(!current())return;
-    try{room.change(s=>{s.mapDescriptor=updated.descriptor;});}
+    const inventory=await this.updateInventory(await decodeRoomMap(updated.descriptor,updated.data));
+    if(!current())return;
+    try{room.change(s=>{
+     s.mapDescriptor=updated.descriptor;
+     if(typeof map.opening==='string'&&s.baseHistory?.[0]?.role==='assistant')s.baseHistory[0].content=map.opening;
+    });}
     catch(error){await this.adapter.mapStore.remove(key);throw error;}
     void this.adapter.mapStore.remove(hostMapKey(room.state.id,previous.descriptor.hash)).catch(()=>{});
     void this.adapter.mapStore.remove(hostMapKey(room.state.id)).catch(()=>{});
-    this.mapWire=updated;this.installedPlayers=new WeakSet();
+    this.inventory=inventory;this.mapWire=updated;this.installedPlayers=new WeakSet();
    this.broadcast();
    }catch(error){
     if(current()&&this.adapter.matchesChat?.(room.state)!==false)throw error;
@@ -1060,11 +1187,16 @@ export class Controller {
   const current=()=>this.room===room&&!this.closed&&room.state.phase==='generating'&&room.state.attemptId===attempt;
   try{
    const state=reroll?{...room.state,results:room.state.results.slice(0,-1)}:room.state;
-   const raw=await this.adapter.generate(state);
+   let raw;
+   try{raw=await this.adapter.generate(state);}
+   catch(error){
+    if(error?.status===524||error?.response?.status===524||/\b524\b/.test(String(error?.message??error)))generationReply({status:524});
+    throw error;
+   }
    if(!current())return;
    this.refreshHostChat();
    if(!current())return;
-   if(typeof raw!=='string')throw Error('模型没有返回文本');
+   generationReply(raw);
    splitReply(raw,state.frozen.players);
    const processed=await this.processors.run(raw,reroll?room.state.round-1:room.state.round,attempt,
     reroll?'reroll':'round',room.state.disabledProcessors??[],()=>{if(current())this.broadcast();});
@@ -1118,12 +1250,65 @@ export class Controller {
  }
  cancel(){this.requireHost();this.adapter.cancel();this.processors.cancel();this.room.fail(this.room.state.attemptId,'已取消生成，可以重试');this.broadcast();}
  clearChat(){this.requireHost();this.room.clearChat();this.broadcastChat();}
- async end(){this.requireHost();const room=this.room;this.adapter.cancel();this.processors.cancel();room.end();this.broadcast();if(room.state.mapDescriptor){
-  for(const key of [hostMapKey(room.state.id),hostMapKey(room.state.id,room.state.mapDescriptor.hash)])
-   void this.adapter.mapStore.remove(key).catch(()=>{});
- }await new Promise(r=>setTimeout(r,300));if(this.room===room)this.close();}
+ async suspendHost(){
+  this.requireHost();const room=this.room;
+  if(room.state.phase==='generating'||room.state.operation)throw Error('请等待本轮处理完成');
+  const previous=room.state.originChat,linked=this.adapter.matchesChat?.(room.state);
+  this.save();this.close();
+  if(previous&&linked)await this.adapter.openLinkedChat({chatRef:previous},()=>this.closed);
+ }
+ async end(){
+  this.requireHost();const room=this.room;
+  this.adapter.cancel();this.processors.cancel();room.end();this.broadcast();
+  await new Promise(resolve=>setTimeout(resolve,300));
+  if(this.room===room)this.close();
+ }
+ async probeRoom(row){
+  if(this.presence.get(row.id)?.pending)return;
+  const status={pending:true,state:'unknown',at:Date.now()};
+  this.presence.set(row.id,status);
+  try{status.state=await checkPresence(row);}catch{status.state='unknown';}
+  status.pending=false;status.at=Date.now();
+  if(!this.view)this.emit();
+ }
+ async resumeRoom(row,password){
+  if(row.ended)throw Error('本局已经结束');
+  if(row.role==='host')return this.host(null,null,true,'public',{roomId:row.id});
+  if(await checkPresence(row)!=='online')throw Error('主机暂时无法接受重连');
+  if(row.needsPassword&&!password)throw Error('请输入原房间密码');
+  this.config=row.network??{};
+  return this.join(row.invite,row.profile,row.seat,{password,roomId:row.id});
+ }
+ async updateInventory(map){
+  const key='inventory:'+map.roomId;
+  const groups=roomInventory(map,await this.adapter.mapStore.get?.(key));
+  await this.adapter.mapStore.put?.(key,groups);
+  return groups;
+ }
+ async storedMap(row){
+  if(row.role==='guest')return (await this.adapter.mapStore.get('isolated:'+row.id))?.map;
+  const saved=this.library.host(row.id);
+  const descriptor=saved?.state.mapDescriptor;
+  if(!descriptor)return null;
+  const wire=await this.adapter.mapStore.get(hostMapKey(row.id,descriptor.hash));
+  return wire?decodeRoomMap(descriptor,wire.data):null;
+ }
+ async deleteLocalRoom(row){
+  if(this.view?.id===row.id)throw Error('请先离开这个房间');
+  const saved=row.role==='host'?this.library.host(row.id):null;
+  const cached=await this.adapter.mapStore.get('isolated:'+row.id);
+  await this.adapter.deleteRoomChats(row.id,saved?.state.chatRef??cached?.chatRef);
+  await this.adapter.mapStore.forgetGuestRoom(row.id);
+  if(saved?.state.mapDescriptor)await this.adapter.mapStore.remove(hostMapKey(row.id,saved.state.mapDescriptor.hash));
+  if(this.guestResume.get()?.roomId===row.id)this.guestResume.clear();
+  await this.adapter.mapStore.remove('inventory:'+row.id);
+  this.library.remove(row.id);
+  if(row.tokenKey?.startsWith('mm-lobby-token')&&!this.library.list().some(r=>r.tokenKey===row.tokenKey))
+    this.storage.removeItem(row.tokenKey);
+  this.presence.delete(row.id);this.emit();
+ }
  close(){
-  this.chatError='';
+  this.inventory=null;this.browsing=null;this.chatError='';
   this.resultCache=null;
   clearTimeout(this.gameTimer);this.gameRequest?.finish();this.gameRequest=null;
   this.gameView=null;this.gameError='';this.gameRevision=0;this.gameRestoring=false;

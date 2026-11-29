@@ -1,7 +1,7 @@
 import {expandWorldInfo} from './worldinfo.mjs';
 import {participantContext} from './context.mjs';
 import {modelActionText,privateActionMode,visibleActionText} from './action-segments.mjs';
-import {createTavernMapAdapter} from './tavern-room-map.mjs';
+import {createTavernMapAdapter,readListedChat} from './tavern-room-map.mjs';
 import {ATTACHMENT_TYPES,MAX_ATTACHMENT_BYTES,attachmentPath} from './shared-attachments.mjs';
 import {moneyPrompt,replyWithMoney} from './games/rp-money.mjs';
 
@@ -156,7 +156,7 @@ export function createAdapter(host,helper=host.TavernHelper){
    const ref={avatar_url:avatar,file_name:chatId};
    const metadata={...c.chatMetadata,main_chat:binding.chatRef.chatId,integrity:crypto.randomUUID(),miemie_lobby_branch:branch.id};
    const messages=[{user_name:'unused',character_name:'unused',chat_metadata:metadata},...structuredClone(c.chat.slice(0,floor+1))];
-   const prior=await chatRequest('/api/chats/get',ref);
+   const prior=await readListedChat(chatRequest,ref);
    if(!isCurrent()||!matchesChat(binding))throw Error('已取消联机分支');
    if(prior?.length){
     if(prior[0]?.chat_metadata?.miemie_lobby_branch!==branch.id)throw Error('已有同名对话，请重试发起投票');
@@ -166,7 +166,7 @@ export function createAdapter(host,helper=host.TavernHelper){
    }
    if(!isCurrent()||!matchesChat(binding))throw Error('联机分支已保存，请返回原对话后重试');
    await c.openCharacterChat(chatId);
-   const next={...currentChat(context()),...(binding.presetName?{presetName:binding.presetName,presetRegexes:binding.presetRegexes}:{})};
+   const next={...(binding.isolated?binding:{}),...currentChat(context()),...(binding.presetName?{presetName:binding.presetName,presetRegexes:binding.presetRegexes}:{})};
    if(next.chatRef?.avatar!==avatar||next.chatRef.chatId!==chatId||
      context().chatMetadata?.miemie_lobby_branch!==branch.id)throw Error('无法打开联机分支');
    return next;
@@ -179,6 +179,17 @@ export function createAdapter(host,helper=host.TavernHelper){
    const c=context(),sameName=personas.filter(persona=>persona.name===c?.name1);
    return sameName.find(persona=>persona.description===(c?.powerUserSettings?.persona_description||''))?.id
     ?? (sameName.length===1?sameName[0].id:'');
+  },
+  openingChoices(binding){
+   if(!matchesChat(binding))return null;
+   const row=context().chat?.[0];
+   return !row?.is_user&&!row?.is_system&&row?.swipes?.length>1?{options:row.swipes,index:row.swipe_id??0}:null;
+  },
+  async selectOpening(binding,index){
+   const choices=this.openingChoices(binding);
+   if(!choices||!Number.isInteger(index)||typeof choices.options[index]!=='string')throw Error('开场白不可用');
+   const c=context(),row=c.chat[0];
+   row.swipe_id=index;row.mes=choices.options[index];c.updateMessageBlock(0,row);await c.saveChat();
   },
   hostChat(){return currentChat(context());},
   matchesChat,
@@ -352,7 +363,7 @@ export function createAdapter(host,helper=host.TavernHelper){
    const message=deferMoney&&result.moneyOrigin?result.story+'\n\n'+result.moneyOrigin:result.message;
    const old=chat[index];
    const {newerVariant,newerStory,newerMoney}=roundUpdates(old?.extra,result,{host,deferMoney});
-   if(index<0)messages.push({role:'assistant',message,extra});
+   if(index<0)messages.push({role:'assistant',...(binding.isolated?{name:binding.character}:{}),message,extra});
    else if(newerVariant||newerStory||newerMoney){
     if(!helper.setChatMessages)throw Error('当前酒馆助手不能更新已同步的回复');
     const savedExtra={...old.extra,...extra};
@@ -368,7 +379,12 @@ export function createAdapter(host,helper=host.TavernHelper){
       :message;
     await helper.setChatMessages([{message_id:index,message:savedMessage,extra:savedExtra}]);
    }
-   if(messages.length)await helper.createChatMessages(messages);
+   // Some Tavern versions assign a rendered floor its ID from the current chat length.
+   // Append separately so the action and reply each receive their own native floor.
+   for(const row of messages){
+    if(!matchesChat(binding))return false;
+    await helper.createChatMessages([row]);
+   }
    return true;
   },
  };

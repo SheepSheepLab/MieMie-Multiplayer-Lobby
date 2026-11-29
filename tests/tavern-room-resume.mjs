@@ -19,15 +19,20 @@ const fixtureBooks = ['Lore','Side Lore','Chat Lore'].map(name=>fixtureCard+' '+
 const sideCard = fixtureCard + ' (other card)';
 const cardSecret = 'PRIVATE_CARD_CONTEXT_TEST_ONLY';
 const fixturePassword = 'test-room-password';
+const android=process.env.MIEMIE_ANDROID_CDP;
+const trace=step=>{if(process.env.MIEMIE_TRACE)console.log(step);};
+const isolated = process.env.MIEMIE_LEGACY_NATIVE_GUEST !== '1';
+
 let signalServer;
 let browser;
 
 try {
-  await new Promise(resolve => PeerServer({host: '127.0.0.1', port: 0, path: '/'}, server => {
+  await new Promise(resolve => PeerServer({host: '127.0.0.1', port:android?18964:0, path: '/'}, server => {
     signalServer = server;
     resolve();
   }));
   const network = {host: '127.0.0.1', port: signalServer.address().port, path: '/', secure: false, config: {iceServers: []}};
+  if(android)network.config={iceTransportPolicy:'relay',iceServers:[{urls:'turn:127.0.0.1:19892?transport=udp',username:'tt-qa',credential:'loopback-only-test'}]};
   const engine=process.env.MIEMIE_LOBBY_BROWSER;
   browser = await (engine==='webkit'?webkit:chromium).launch(engine==='edge'?{channel:'msedge'}:{});
   const errors = [], modelRequests = [];
@@ -63,6 +68,8 @@ try {
       if (url.origin === origin && url.pathname === '/api/backends/chat-completions/generate') {
         assert.ok(isHost, 'Guest must never call the model');
         modelRequests.push(route.request().postDataJSON());
+        if(isolated&&modelRequests.length===1)
+          return route.fulfill({status:524,json:{error:{message:'Custom OpenAI endpoint failed with status 524',code:524}}});
         return route.fulfill({json: {choices: [{message: {role: 'assistant', content:
           '共同剧情测试。<user0><status>房主专属'+(testMoney?'\n💰持有金钱: 2000':'')+
           '</status></user0><user1><status>来宾专属'+(testMoney?'\n💰持有金钱: 1650':'')+'</status></user1>'}, finish_reason: 'stop'}]}});
@@ -77,10 +84,11 @@ try {
       await dismissOnboarding();
       await page.waitForFunction(() => !!SillyTavern.getContext().powerUserSettings?.personas);
     }
-    await ready();
+    await ready();trace('Loaded '+origin);
     await page.evaluate(async ({isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney}) => {
       const st = await import('/script.js');
       const c = SillyTavern.getContext();
+      if(isHost&&Array.isArray(c.extensionSettings.regex))c.extensionSettings.regex=c.extensionSettings.regex.filter(r=>!['本房间显示更新','成员显示冲突'].includes(r.scriptName));
       const name = isHost ? '房主测试身份' : '来宾测试身份';
       const personaId = 'miemie-test-persona.png';
       const profile = '联机测试人员';
@@ -93,7 +101,7 @@ try {
         await st.getCharacters();
       };
       if (!isHost) {
-        if(testMoney){
+        {
           const name='虚拟金钱测试来宾的本地聊天';
           if(!c.characters.some(card=>card.name===name)){
             const card=new FormData();
@@ -102,6 +110,7 @@ try {
             await createCard(card);
           }
           await st.selectCharacterById(c.characters.findIndex(card=>card.name===name));
+          const active=SillyTavern.getContext();await active.openCharacterChat('单人验收 '+Date.now());await SillyTavern.getContext().saveChat();
         }
         return;
       }
@@ -137,10 +146,12 @@ try {
       }
       await TavernHelper.rebindCharWorldbooks('current',{primary:books[0],additional:[books[1]]});
       await TavernHelper.rebindChatWorldbook('current',books[2]);
+      await TavernHelper.rebindGlobalWorldbooks([...new Set([...TavernHelper.getGlobalWorldbookNames(),books[1]])]);
       const scripts=TavernHelper.getScriptTrees({type:'character'});
       if(!scripts.some(script=>script.name==='同步测试脚本')){
         TavernHelper.replaceScriptTrees([...scripts,{name:'同步测试脚本',type:'script',enabled:true,
-          content:'window.parent.__miemieFixtureCardScript=true;',data:{fixture:'FIXTURE_HOST_CARD_RUNTIME'},export_with:{data:true}}],{type:'character'});
+          content:'window.parent.__miemieFixtureCardScript=true;',data:{fixture:'FIXTURE_HOST_CARD_RUNTIME'},export_with:{data:true}},
+          {name:'隔离显示脚本',type:'script',enabled:true,content:'// @miemie-room-display 1\nif(typeof registerRoomDisplay==="function")registerRoomDisplay(text=>text.replace("第三个开场","第三个开场（房间显示）"));'}],{type:'character'});
       }
       await TavernHelper.replaceTavernRegexes([{
         id:crypto.randomUUID(),script_name:'同步测试正则',enabled:true,find_regex:'FIXTURE_NEVER_MATCH',
@@ -156,13 +167,19 @@ try {
       delete preset.extensions.tavern_helper;
       await TavernHelper.createPreset(fixturePreset,preset);
       TavernHelper.loadPreset(fixturePreset);
+      if(isHost){
+        const engine=await import('/scripts/extensions/regex/engine.js');
+        engine.allowScopedScripts?.(SillyTavern.getContext().characters[index].avatar);
+        engine.allowPresetScripts?.(engine.getCurrentPresetAPI(),fixturePreset);
+      }
     }, {isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney});
+    trace('Prepared fixture '+origin);
     const replaced=await page.evaluate(artifact=>{
       window.__lobbyBeforeAcceptanceInstall=window.__miemieMultiplayerLobbyV1;
       const existing=TavernHelper.getScriptTrees({type:'global'});
-      const old=existing.find(row=>row.name===artifact.name);
-      if(old?.content===artifact.content)return false;
-      const trees=old?existing.map(row=>row===old?{...row,content:artifact.content}:row):[...existing,artifact];
+      const old=existing.find(row=>row.id===artifact.id||row.name===artifact.name);
+      if(old?.content===artifact.content && existing.filter(row=>row.id===artifact.id||row.name.startsWith('咩咩联机大厅 ')).length===1)return false;
+      const trees=[...existing.filter(row=>row.id!==artifact.id&&!row.name.startsWith('咩咩联机大厅 ')),artifact];
       TavernHelper.replaceScriptTrees(trees,{type:'global'});
       return true;
     },script);
@@ -181,9 +198,9 @@ try {
       assert.equal(await main.isHidden(), true);
       await open();
     }
-    await open();
+    await open();trace('Opened '+origin);
     await main.locator('.mm-persona-picker summary').click();
-    await main.getByRole('button', {name: isHost ? '房主测试身份' : '来宾测试身份', exact: true}).click();
+    await main.locator('[data-act="select-persona:miemie-test-persona.png"]').click();
     await main.locator('[data-detail="network"] summary').click();
     await main.locator('[data-field="network"]').fill(JSON.stringify(network));
     await main.locator('[data-detail="network"] summary').click();
@@ -192,14 +209,28 @@ try {
 
   const host = await client(hostOrigin, true);
   const guest = await client(guestOrigin, false);
+    if(process.env.MIEMIE_TWINTAIL_FIXTURE){
+      const twin=JSON.parse(await readFile(process.env.MIEMIE_TWINTAIL_FIXTURE));
+      for(const player of [host,guest]){
+        await player.page.evaluate(async t=>{const a=TavernHelper.getScriptTrees({type:'global'});
+          await TavernHelper.replaceScriptTrees([...a.filter(x=>x.id!==t.id),{...t,enabled:true}],{type:'global'});},twin);
+        await player.page.waitForFunction(()=>!!window.__twintailPlugin__);trace('Double ponytail ready');
+      }
+    }
   assert.equal(await guest.page.evaluate(name => SillyTavern.getContext().characters.some(c => c.name === name), fixtureCard), false);
+  if(isolated)await host.page.evaluate(async()=>{
+    const c=SillyTavern.getContext(),first=c.chat[0];
+    const selected='第三个开场 FIXTURE_NEVER_MATCH FIXTURE_PRESET_NEVER_MATCH';
+    first.swipes=[first.mes,'第二个开场',selected];first.swipe_id=2;first.mes=selected;
+    await c.saveChat();
+  });
   const originalChat = await host.page.evaluate(() => SillyTavern.getContext().getCurrentChatId());
   await host.click('entry:create');
   await host.main.locator('[data-field="title"]').fill('夜间列车');
   await host.main.locator('[data-field="password"]').fill(fixturePassword);
   await host.main.locator('[data-field="intro"]').fill('公开简介 <img src="/private-card-test">\n轮流搜查车厢\n灯光忽明忽暗');
   assert.equal(await host.main.locator('[data-field="rules"],[data-field="opening"]').count(),0);
-  await host.click('host');
+  await host.click('host');trace('Room created');
   await host.click('open:visibility');
   await host.click(mixed?'mode:mixed':'mode:hidden');
   await host.main.getByRole('button',{name:'确认',exact:true}).click();
@@ -237,13 +268,178 @@ try {
     });
     assert.deepEqual(result,locked?[]:['click','keydown','keydown','touchstart','contextmenu']);
   }
-  await verifySwipePickerGate(host,true);
+  await verifySwipePickerGate(host,false);
   const linkedChat=host.main.getByRole('region',{name:'联机对话'});
   assert.equal(await linkedChat.locator('strong').textContent(),fixtureCard);
-  assert.equal(await linkedChat.locator('small').textContent(),originalChat);
+  assert.notEqual(await linkedChat.locator('small').textContent(),originalChat);
   assert.equal(await linkedChat.getByRole('status').textContent(),'当前已打开');
   assert.equal(await linkedChat.getByRole('button',{name:'返回联机对话'}).count(),0);
   assert.equal(await linkedChat.getByRole('group',{name:'房间设置'}).getByRole('button').count(),2);
+  if(isolated){
+    if(android){
+      const guestNetwork=structuredClone(network);
+      guestNetwork.config.iceServers[0].urls='turn:10.0.2.2:19892?transport=udp';
+      await (await import('./android-room-isolation.mjs')).androidGuest(android,script,guestNetwork,code,fixturePassword,host);
+    }
+    const state=()=>guest.page.evaluate(()=>{const c=SillyTavern.getContext();return {cards:c.characters.map(x=>x.avatar),chat:c.getCurrentChatId(),books:TavernHelper.getWorldbookNames(),preset:TavernHelper.getLoadedPresetName(),rx:c.extensionSettings.regex,tools:TavernHelper.getScriptTrees({type:'global'}).map(s=>[s.id,s.enabled])}});
+    const roomCache=()=>guest.page.evaluate(()=>new Promise((resolve,reject)=>{
+      const request=indexedDB.open('miemie-multiplayer-lobby-maps',1);
+      request.onupgradeneeded=()=>request.result.createObjectStore('maps');
+      request.onsuccess=()=>{const db=request.result,query=db.transaction('maps').objectStore('maps').getAllKeys();
+        query.onsuccess=()=>{resolve(query.result.filter(k=>String(k).startsWith('isolated:')));db.close();};query.onerror=()=>reject(query.error);};
+      request.onerror=()=>reject(request.error);
+    }));
+    await guest.page.evaluate(()=>{
+      const c=SillyTavern.getContext();
+      c.extensionSettings.regex??=[];
+      c.extensionSettings.regex.push({id:crypto.randomUUID(),scriptName:'成员显示冲突',placement:[2],disabled:false,
+        findRegex:'/共同剧情测试/g',replaceString:'成员本地规则误入联机',markdownOnly:true,trimStrings:[]});
+      c.saveSettingsDebounced();
+    });
+    const before=await state(),oldCache=await roomCache();trace('Checked original data');
+    await guest.main.locator('[data-field="invite"]').fill(code);
+    await guest.main.locator('[data-field="password"]').fill(fixturePassword);
+    await guest.click('join'); await guest.click('map-confirm');
+    await guest.click('close');
+    const story=guest.page.locator('#chat');
+    await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_RENDERED/).waitFor();
+    assert.deepEqual({...await state(),chat:before.chat},before);
+    assert.equal(await guest.page.evaluate(()=>!!window.__miemieFixtureCardScript),false);
+    await verifySwipePickerGate(guest,true);
+    await host.main.locator('[data-host-opening]').selectOption('1');
+    await guest.page.waitForFunction(()=>SillyTavern.getContext().chat[0]?.mes==='第二个开场');
+    await host.main.locator('[data-host-opening]').selectOption('2');
+    await guest.page.waitForFunction(()=>SillyTavern.getContext().chat[0]?.mes.startsWith('第三个开场'));
+    const cached=await roomCache();assert.equal(cached.length,oldCache.length+1);
+    await host.page.evaluate(()=>{
+      const c=SillyTavern.getContext(),rules=c.extensionSettings.regex??=[];
+      rules.push({id:crypto.randomUUID(),scriptName:'本房间显示更新',disabled:false,placement:[2],
+        findRegex:'/FIXTURE_PRESET_NEVER_MATCH/g',replaceString:'FIXTURE_PRESET_UPDATED',trimStrings:[],markdownOnly:true});
+    });
+    await guest.open();
+    await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_UPDATED/).waitFor();
+    if(await guest.main.isVisible())await guest.click('close');
+    await guest.page.evaluate(chat=>SillyTavern.getContext().openCharacterChat(chat),before.chat);
+    await guest.page.waitForFunction(()=>!document.querySelector('#send_textarea').readOnly);
+    assert.doesNotMatch(await story.innerText(),/FIXTURE_CARD_RENDERED|第三个开场/);
+    const carrier=await guest.page.evaluate(()=>{const c=SillyTavern.getContext();return c.characters[c.characterId].avatar;});
+    await host.main.locator('[data-host-opening]').selectOption('1');
+    await guest.page.waitForFunction(()=>new Promise(resolve=>{
+      const req=indexedDB.open('miemie-multiplayer-lobby-maps',1);
+      req.onsuccess=()=>{const db=req.result,q=db.transaction('maps').objectStore('maps').getAll();
+        q.onsuccess=()=>{resolve(q.result.some(x=>x?.map?.opening==='第二个开场'));db.close();};};
+    }));
+    await guest.open();await guest.click('return-chat');
+    await guest.page.waitForFunction(()=>SillyTavern.getContext().chat[0]?.mes==='第二个开场');
+    await host.main.locator('[data-host-opening]').selectOption('2');
+    await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_UPDATED/).waitFor();
+    await guest.reload();await guest.main.locator('[data-field="resumePassword"]').fill(fixturePassword);
+    await guest.main.locator('[data-act^="resume-room:"]').click();await guest.main.getByText('房间资源',{exact:true}).waitFor({timeout:35000}).catch(async error=>{throw Error('返回房间失败 '+(await guest.main.innerText()).slice(-1500),{cause:error});});
+    assert.equal(await guest.main.locator('[data-act="map-confirm"]').count(),0);
+    assert.deepEqual(await roomCache(),cached);
+    await guest.page.evaluate(()=>{
+      const c=SillyTavern.getContext();window.__roomObserverCount=0;
+      c.eventSource.on(c.eventTypes.CHARACTER_MESSAGE_RENDERED,()=>{window.__roomObserverCount++;});
+    });
+    await guest.click('ready');await host.click('start');
+    for(const player of [host,guest]){
+      try{await player.page.getByRole('button',{name:'踏入故事'}).click();}
+      catch(e){throw Error((player===host?'房主':'成员')+'未显示仪式：'+await host.main.innerText()+'；'+await guest.main.innerText(),{cause:e});}
+    }
+    for(const player of [host,guest]){
+      const round=player.page.locator('.mm-inline-round');await round.locator('>summary:not([aria-disabled="true"])').click();
+      await player.page.locator('.mm-inline-action [data-field="action"]').fill(player===host?'房主查看车票':'成员查看车票');
+      await player.page.locator('.mm-inline-action [data-act="action"]').click();
+    }
+    const retry=host.page.locator('.mm-inline-action [data-act="generate"]');
+    if(await retry.filter({hasText:'生成共同剧情'}).isVisible())await retry.click();
+    await host.page.getByText('重试这一轮',{exact:true}).waitFor();
+    const failure=await host.page.locator('.mm-inline-action').innerText();
+    console.log('Model failure reported by lobby:',await host.page.locator('.mm-inline-action .mm-notice').innerText());
+    assert.match(failure,/524|没有返回正文|后端|超时/);assert.doesNotMatch(failure,/状态栏数量或格式不完整/);
+    await host.page.getByText('重试这一轮',{exact:true}).click();await guest.page.waitForFunction(()=>{
+      const c=SillyTavern.getContext(),rows=c.chat.filter(m=>m.extra?.miemie_lobby_result);
+      const rendered=[...document.querySelectorAll('#chat > .mes[mesid] .mes_text')].filter(e=>e.innerText.includes('共同剧情测试'));
+      return rows.length===1&&rendered.length===1&&rendered[0].innerText.includes('来宾专属');
+    }).catch(async err=>{const state=await guest.page.evaluate(()=>({
+      native:SillyTavern.getContext().chat.map(m=>[m.extra?.miemie_lobby_result,m.mes.slice(0,60)]),
+      meta:SillyTavern.getContext().chatMetadata?.miemie_room_id,frame:document.querySelectorAll('iframe[sandbox="allow-scripts"][hidden]').length, rendered:[...document.querySelectorAll('#chat > .mes')].map(e=>[e.getAttribute('mesid'),e.querySelector('.mes_text')?.innerText?.slice(0,80),e.querySelector('textarea')?.outerHTML.slice(0,200)])
+    }));throw Error(JSON.stringify({state,errors:errors.slice(-12)}),{cause:err});});
+    if(process.env.MIEMIE_NATIVE_SCREENSHOT)await guest.page.screenshot({path:process.env.MIEMIE_NATIVE_SCREENSHOT});
+    const shown=await story.innerText();assert.match(shown,/来宾专属/);assert.doesNotMatch(shown,/房主专属/);
+    assert.ok(await guest.page.evaluate(()=>window.__roomObserverCount>0),'原生全局监听器能观察联机楼层');
+    assert.equal(modelRequests.length,2);
+    for(const request of modelRequests){
+      const serialized=JSON.stringify(request);
+      for(const i of [0,1,2])assert.ok(serialized.includes('LOBBY_IMPORTED_WORLD_ENTRY_'+i),'房主模型请求缺少世界书 '+i);
+    }
+    assert.doesNotMatch(shown,/成员本地规则误入联机/);
+    await guest.open();await guest.click('leave');await guest.page.locator('[data-confirm-accept]').click();
+
+    await guest.page.waitForFunction(()=>!document.querySelector('.mm-isolated-dialogue')&&!document.querySelector('.mm-seat.mine'));
+    await guest.page.waitForFunction(id=>SillyTavern.getContext().getCurrentChatId()===id,before.chat);
+    assert.deepEqual(await state(),before);
+    assert.deepEqual(await roomCache(),cached);
+    const id=cached.find(key=>!oldCache.includes(key)).slice('isolated:'.length);
+    const row=guest.main.locator('[data-room-row="'+id+'"]');
+    await row.locator('[data-act^="browse-room:"]').click();
+    await guest.main.getByText('对话绑定',{exact:false}).first().waitFor();
+    await guest.click('import-map:'+id);await guest.page.locator('[data-confirm-accept]').click();
+    await guest.main.getByText(/已导入个人酒馆/).waitFor({timeout:30000}).catch(async error=>{throw Error((await guest.main.innerText()).slice(-1000),{cause:error});});
+    await guest.click('library-back');
+    await host.open();
+    await host.main.locator('[data-host-opening]').selectOption('1');
+    await host.click('suspend-host');
+    await host.page.waitForFunction(ref=>SillyTavern.getContext().getCurrentChatId()===ref,originalChat);
+    await row.getByText(/主机离线/).waitFor({timeout:35000});
+    assert.equal(await row.locator('[data-act^="resume-room:"]').isEnabled(),false);trace('Verified offline A');
+    const listState=await host.page.evaluate(async original=>{
+      const st=await import('/script.js');await st.displayPastChats();
+      return [...document.querySelectorAll('#select_chat_div .select_chat_block_wrapper')].map(row=>({
+        name:row.querySelector('.select_chat_block').getAttribute('file_name').replace(/\.jsonl$/i,''),hidden:getComputedStyle(row).display==='none'
+      })).filter(row=>row.name===original||row.name.startsWith('联机 · '));
+    },originalChat);
+    assert.ok(listState.some(row=>row.name===originalChat&&!row.hidden));
+    assert.ok(listState.some(row=>row.name==='联机 · '+id&&row.hidden));
+    await host.page.evaluate(async()=>{await TavernHelper.createChatMessages([{role:'user',message:'候选续局历史测试'}]);});
+    await host.click('entry:create');
+    await host.main.locator('[data-field="title"]').fill('第二间测试房');
+    await host.main.locator('[data-field="historyMode"]').selectOption('shared');
+    await host.click('host');
+    const otherCode=await host.main.locator('.mm-invite').inputValue();
+    await guest.main.locator('[data-detail="network"] summary').click();
+    await guest.main.locator('[data-field="network"]').fill(JSON.stringify(network));
+    await guest.main.locator('[data-detail="network"] summary').click();
+    await guest.main.locator('[data-field="invite"]').fill(otherCode);
+    await guest.click('join');await guest.click('map-confirm').catch(async error=>{throw Error((await guest.main.innerText()).slice(-800),{cause:error});});
+    await guest.page.waitForFunction(()=>SillyTavern.getContext().chat.some(m=>m.mes==='候选续局历史测试'));
+    const otherId=await guest.page.evaluate(()=>SillyTavern.getContext().chatMetadata.miemie_room_id);
+    assert.notEqual(otherId,id);
+    await guest.click('leave');await guest.page.locator('[data-confirm-accept]').click();
+    await guest.main.locator('[data-room-row="'+otherId+'"]').getByText(/主机在线/).waitFor({timeout:35000});
+    assert.equal(await row.locator('[data-act^="resume-room:"]').isEnabled(),false);
+    await host.click('suspend-host');
+    await host.click('resume-room:'+id);
+    await row.getByText(/主机在线/).waitFor({timeout:35000});
+    await guest.main.locator('[data-room-row="'+otherId+'"]').getByText(/主机离线/).waitFor({timeout:35000});
+    await guest.click('delete-room:'+otherId);await guest.page.locator('[data-confirm-accept]').click();
+    await guest.main.locator('[data-room-row="'+otherId+'"]').waitFor({state:'detached'});
+    await guest.click('delete-room:'+id);await guest.page.locator('[data-confirm-accept]').click();
+    await row.waitFor({state:'detached'});
+    assert.deepEqual(await roomCache(),oldCache);
+    await guest.page.evaluate(async({carrier,id,otherId,original})=>{
+      const c=SillyTavern.getContext();
+      async function read(file_name){
+        const response=await fetch('/api/chats/get',{method:'POST',headers:c.getRequestHeaders(),body:JSON.stringify({avatar_url:carrier,file_name})});
+        if(!response.ok)throw Error('查询验收聊天文件失败');
+        return response.json();
+      }
+      for(const roomId of [id,otherId])if((await read('联机 · '+roomId)).length)throw Error('房间聊天仍然存在');
+      if(!(await read(original)).length)throw Error('原个人聊天丢失');
+    },{carrier,id,otherId,original:before.chat});
+    assert.equal(await guest.page.evaluate(()=>SillyTavern.getContext().characters.some(c=>c.data?.extensions?.miemie_personal_import)),true);
+    console.log('PASS isolated live Tavern: real room, selected opening, both display rules, no native import, return, reopen, leave');
+  }else{
   async function join() {
     await guest.main.locator('[data-field="invite"]').fill(code);
     await guest.main.locator('[data-field="password"]').fill(fixturePassword);
@@ -365,7 +561,7 @@ try {
   assert.notEqual(await host.page.evaluate(() => SillyTavern.getContext().getCurrentChatId()), originalChat);
   async function returnToChat() {
     await linkedChat.getByRole('status').filter({hasText:'已切离'}).waitFor();
-    assert.equal(await linkedChat.locator('small').textContent(),originalChat);
+    assert.notEqual(await linkedChat.locator('small').textContent(),originalChat);
     await linkedChat.getByRole('button',{name:'返回联机对话'}).click();
     await host.main.waitFor({state:'hidden'});
     assert.deepEqual(await host.page.evaluate(()=>{
@@ -657,6 +853,7 @@ try {
   assert.equal(await host.main.locator('[data-act="restore"]').count(), 0);
   assert.deepEqual(errors, []);
   console.log('PASS two SillyTavern instances: map transfer, chat guard, shortcut across chats and cards, refresh and rejoin, preserved actions, host-only generation, private transcript');
+  }
 } finally {
   await browser?.close();
   signalServer?.close();

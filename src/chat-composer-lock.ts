@@ -4,6 +4,7 @@ const swipePickerControls = '.swipes-counter, .mes_swipe_picker';
 export function createChatComposerLock(doc: Document, actionPanel: HTMLElement) {
   let input: HTMLTextAreaElement | null = null;
   let replaced: HTMLElement | null = null;
+  let hostOpening=false;
   let originalReadOnly = false;
   const stop = (event: Event) => {
     if (!input) return;
@@ -13,7 +14,10 @@ export function createChatComposerLock(doc: Document, actionPanel: HTMLElement) 
     const shortcut = ['ArrowLeft', 'ArrowRight'].includes(key) && !target?.closest('input, textarea, select, [contenteditable], .mm-lobby');
     const opensSwipePicker = target?.closest(swipePickerControls) &&
       (['click', 'touchstart', 'contextmenu'].includes(event.type) || [' ', 'Enter'].includes(key));
-    const blocked = opensSwipePicker || (event.type === 'click' && target?.closest(nativeButtons))
+    const opening=target?.closest('#chat > .mes[mesid="0"]');
+    if(hostOpening&&opening&&target?.closest('.swipe_left,.swipe_right,'+swipePickerControls))return;
+    const guestEdit=!hostOpening&&target?.closest('#chat .mes_edit,#chat .mes_edit_delete,#chat .mes_delete');
+    const blocked = guestEdit || opensSwipePicker || (event.type === 'click' && target?.closest(nativeButtons))
       || (event.type === 'submit' && target === form)
       || (target === input && key === 'Enter') || shortcut;
     if (blocked) {
@@ -25,7 +29,8 @@ export function createChatComposerLock(doc: Document, actionPanel: HTMLElement) 
   const events = ['click', 'submit', 'keydown', 'touchstart', 'contextmenu'];
   for (const name of events) doc.addEventListener(name, stop, {capture:true,passive:false});
 
-  function sync(locked: boolean) {
+  function sync(locked: boolean,host=false) {
+    hostOpening=host;
     const next = locked ? doc.querySelector<HTMLTextAreaElement>('#send_textarea') : null;
     const anchor = next?.closest<HTMLElement>('#send_form') ?? next;
     if (next === input && anchor === replaced && (!anchor || anchor.nextElementSibling === actionPanel)) return !!next;

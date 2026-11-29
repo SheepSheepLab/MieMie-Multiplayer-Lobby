@@ -31,6 +31,26 @@ export function participantContext(players) {
   };
 }
 
+export function generationReply(raw) {
+  const timeout = () => new Error('房主的模型接口超时（524），本轮行动已保留。请检查房主的模型连接后重试本轮。');
+  if (typeof raw !== 'string' || !raw.trim()) {
+    if (raw?.status === 524 || raw?.error?.code === 524) throw timeout();
+    throw Error('房主的模型接口没有返回正文，本轮行动已保留。请查看酒馆的后端提示并重试本轮。');
+  }
+  const text = raw.trim();
+  if (text.startsWith('{')) {
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { /* A regular reply can start with JSON. */ }
+    if (parsed?.error) {
+      if (Number(parsed.error.code??parsed.status)===524 || /\b524\b/.test(String(parsed.error.message??parsed.error))) throw timeout();
+      throw Error('房主的模型接口返回错误，本轮行动已保留。请查看酒馆的后端提示。');
+    }
+  }
+  if (/^(?:error code:\s*524|524(?:\s+(?:timeout|a timeout occurred))?)$/i.test(text)
+      || /^(?:failed to generate chat completion|internal error: custom openai endpoint|custom openai endpoint failed)[^<>]{0,500}\b524\b/i.test(text)) throw timeout();
+  return raw;
+}
+
 export function splitReply(reply, players) {
   const ordered = validatePlayers(players);
   const expected = new Set(ordered.map(p => p.seat));
@@ -44,7 +64,8 @@ export function splitReply(reply, players) {
     return '';
   });
   if (statuses.size !== ordered.length || /<\/?(?:status|user\d)(?:\s|>)/i.test(story)) {
-    throw new Error('状态栏数量或格式不完整，请房主重试');
+    const missing = ordered.filter(p => !statuses.has(p.seat)).map(p => 'user' + p.seat);
+    throw new Error('模型已返回文本，' + (missing.length ? '缺少完整的 ' + missing.join('、') + ' 状态栏' : '状态栏标签未正确闭合') + '。本轮行动已保留，请房主重试');
   }
   return {
     story: story.trim(),

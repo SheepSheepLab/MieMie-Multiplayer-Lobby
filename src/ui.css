@@ -720,3 +720,10 @@ button[data-lobby-tool=chat]{border-radius:50%;border-color:#5c9da9!important;co
 @container (max-width:430px){
  .mm-inline-action .mm-player-action-heading strong{font-size:11px}
 }
+
+.mm-lobby .mm-library-room {padding:.8em 0;border-bottom:1px solid currentColor}
+.mm-lobby .mm-library-room small {margin-inline-start:.6em}
+.mm-lobby .mm-library-room > div {display:flex;gap:.5em;flex-wrap:wrap;margin-top:.5em}
+.mm-lobby .mm-resource {margin:.5em 0 .5em 1em}
+.mm-lobby .mm-resource.mm-inactive > summary {opacity:.6}
+.mm-lobby .mm-resource pre {max-height:35vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}

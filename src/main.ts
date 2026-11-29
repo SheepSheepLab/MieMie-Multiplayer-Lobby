@@ -1,3 +1,4 @@
+import {createRoomFloorDisplay} from './room-floor-display';
 import {Controller} from './controller.mjs';
 import {createAdapter} from './adapter.mjs';
 import {startLobbyPresentation} from './presentation/lobby-presentation';
@@ -63,6 +64,9 @@ function boot(){
  actionPanel.setAttribute('aria-label','回合行动');
  actionPanel.tabIndex=-1;
  const openingMaterial=createOpeningMaterial(host,actionPanel);
+ const floorDisplay=createRoomFloorDisplay(doc,()=>host.SillyTavern.getContext());
+ const historyStyle=doc.createElement('style');
+ doc.head.appendChild(historyStyle);
  const composerLock=createChatComposerLock(doc,actionPanel);
  let actionMounted=false,openingFolded=false,expandedVote:string|undefined;
  const confirmation=createLobbyConfirmation(doc);
@@ -79,7 +83,7 @@ function boot(){
  const appearance=createLauncherAppearance(host),settings=createLauncherSettings(panel,frame,appearance),tracker=createActivityTracker();
  let disposed=false,composing=false,entryTab='join',busy=0,notice='',controller:any,roomId:string|null=null,chatWindow:ReturnType<typeof createChatWindow>|null=null;
  let chatNotice='',chatComposing=false;
- const drafts={...adapter.profile(),title:'今晚一起冒险',invite:'',chat:'',action:'',network:'',password:'',joinMode:'short',intro:'',resumePassword:''};
+ const drafts={...adapter.profile(),title:'今晚一起冒险',invite:'',chat:'',action:'',network:'',password:'',joinMode:'short',intro:'',resumePassword:'',historyMode:'opening'};
  const personaDraft={personas:adapter.personas(),personaId:''};
  Object.assign(drafts,personaDraft);
  let lastTavernPersonaId='';
@@ -186,14 +190,19 @@ function boot(){
  function refreshLinkedChat(){
   const binding=controller?.chatBinding();
   const inLinkedChat=!!binding&&controller.view?.phase!=='ended'&&adapter.matchesChat(binding);
-  const mounted=composerLock.sync(inLinkedChat);
+  if(inLinkedChat&&binding.isolated&&controller.mapSync?.state==='ready'){
+   const pending=adapter.syncGuestOpening(binding);
+   if(pending)void pending.catch(fail);
+  }
+  floorDisplay.sync(inLinkedChat&&binding?.isolated?binding:null);
+  if(inLinkedChat&&binding.chatRef)adapter.rememberChat(controller.view.id,binding.chatRef);
+  const filter=adapter.listFilter();
+  if(historyStyle.textContent!==filter)historyStyle.textContent=filter;
+  const mounted=composerLock.sync(inLinkedChat,controller?.mode==='host');
   const changed=mounted!==actionMounted;
   if(changed&&!mounted)composing=false;
   actionMounted=mounted;
   if(changed&&inLinkedChat)controller.scriptSync.chatChanged();
-  if(controller?.mode==='guest'){
-   try{adapter.refreshMapPreset(binding,inLinkedChat);}catch(error){console.warn('[咩咩联机大厅]',error);}
-  }
   if(binding)void controller.syncTranscript();
   refreshAttachmentRails();
   return changed;
@@ -263,6 +272,12 @@ function boot(){
   if(await roomOverlay.close()&&roomPage===page){roomPage=null;notice='';}
  }
  roomOverlay.scrim.addEventListener('click',()=>void closeRoomPage());
+ content.addEventListener('change',async event=>{
+  const target=event.target as HTMLSelectElement;
+  if(!target.matches('[data-host-opening]')||controller.mode!=='host'||controller.view.phase==='generating')return;
+  try{await adapter.selectOpening(controller.room.state,Number(target.value));await controller.refreshRoomMap();render();}
+  catch(error){fail(error);}
+ });
  function bindInput(node:HTMLElement,onClick:(event:Event)=>void=handleClick,
   onComposition=(active:boolean)=>{composing=active;if(!active)render();}){
   node.addEventListener('input',e=>{
@@ -538,11 +553,44 @@ function boot(){
    input.dispatchEvent(new host.Event('input',{bubbles:true}));
    return;
   }
-  const operation=['host','join','restore','resume-guest','start','generate','leave','return-chat'].includes(action);if(operation&&busy)return;
+  const operation=['host','join','restore','resume-guest','start','generate','leave','return-chat'].includes(action)||/^(resume-room|delete-room|import-map):/.test(action);if(operation&&busy)return;
   const restorePicker = action.startsWith('select-persona:');
   const restoreControl = ['mode:public','mode:hidden','mode:mixed','persona','return-chat','join-mode:short','join-mode:long'].includes(action);
   if(operation)busy++;notice='';
   try{
+   if(action==='library-next'||action==='library-prev'){
+    controller.libraryPage=(controller.libraryPage??0)+(action==='library-next'?1:-1);render();return;
+   }
+   if(action==='library-back'){controller.browsing=null;controller.resourceDetail=null;render();return;}
+   if(action.startsWith('resource-detail:')){
+    const [,gi,ix]=action.split(':');
+    const item=(controller.browsing?.groups??controller.inventory)?.[Number(gi)]?.items[Number(ix)];
+    controller.resourceDetail=item===controller.resourceDetail?null:item;render();return;
+   }
+   if(/^(browse-room|resume-room|delete-room|import-map):/.test(action)){
+    const [kind,id]=action.split(':');
+    const row=controller.library.list().find(row=>row.id===id);
+    if(!row)throw Error('找不到本地房间');
+    if(kind==='browse-room'){
+      controller.browsing={...row,groups:await adapter.mapStore.get('inventory:'+id)??[]};
+    }else if(kind==='resume-room'){
+      await controller.resumeRoom(row,drafts.resumePassword);drafts.resumePassword='';
+    }else if(kind==='delete-room'){
+      if(await ask('删除本地房间','删除「'+row.title+'」的联机楼层、资源和附件。已导入个人酒馆的副本会保留。','删除',true)){
+        render();
+        await controller.deleteLocalRoom(row);
+      }
+    }else if(await ask('导入我的酒馆','复制角色卡、绑定世界书、预设及全局资源。全局世界书将加入当前绑定，导入的全局正则与脚本初始停用。','导入')){
+      const map=await controller.storedMap(row);
+      if(!map)throw Error('本机还没有下载房间资源');
+      notice='已导入个人酒馆：'+await adapter.importPersonalMap(map);
+    }
+    render();return;
+   }
+   if(action==='suspend-host'){
+    await controller.suspendHost();
+    return;
+   }
    if(action==='room-persona'){
     if(controller.view?.phase==='lobby'){
      const personas=adapter.personas(),self=controller.view.players.find(p=>p?.id===controller.myId);
@@ -570,8 +618,7 @@ function boot(){
    }
    if(action==='persona'){syncPersonas();}
    else if(action==='map-confirm'){
-    if(!panel.hidden&&!controller.mapChat)await presentation.back();
-    await controller.installRoomMap();
+    await controller.installRoomMap(content.querySelector<HTMLSelectElement>('[data-room-character]')?.value);
    }
    else if(action==='map-check'){
     if(!await controller.checkRoomAssets()&&controller.mapSync?.state!=='asset-error')
@@ -596,7 +643,7 @@ function boot(){
      const persona={name:selected.name,description:selected.description};
      if(action==='join')await controller.join(drafts.invite,persona,undefined,{password:drafts.password});
      else await controller.host(persona,drafts.title,false,'public',{
-      mode:drafts.joinMode,password:drafts.password,scene:{intro:drafts.intro},
+      mode:drafts.joinMode,password:drafts.password,historyMode:drafts.historyMode,scene:{intro:drafts.intro},
      });
     }
     drafts.password='';
@@ -640,7 +687,7 @@ function boot(){
     if(await ask('结束联机','所有玩家将离开房间，队伍聊天室记录也会清空。','结束联机',true))await controller.end();
    }
    else if(action==='leave'){
-    if(await ask('离开房间','如需继续，可以通过原邀请重新加入。','离开房间',true))await controller.leave();
+    if(await ask('离开房间','联机记录和房间资源将保留。主机在线时，可从「我的房间」返回。','离开房间',true))await controller.leave();
    }
    else if(action==='reconnect')await controller.reconnect();
    else if(action.startsWith('takeover:'))controller.requestTakeover(Number(action.slice(9)));
@@ -720,14 +767,14 @@ roomOverlay.sheet.addEventListener('change',event=>{
   open:presentation.open,
   dispose(){
    if(disposed)return;
-   disposed=true;
+   disposed=true;host.clearInterval(presenceTimer);
    window.removeEventListener('pagehide',onPageHide);
    window.removeEventListener('unload',onPageHide);
    doc.removeEventListener('keydown',onKey,true);
    doc.removeEventListener('visibilitychange',reflectVisibility);
    if(mapProgressFrame)host.cancelAnimationFrame(mapProgressFrame);
    if(countdownTick!==undefined)host.clearInterval(countdownTick);
-   gameRoom.dispose();confirmation.dispose();
+   historyStyle.remove();floorDisplay.close();gameRoom.dispose();confirmation.dispose();
    attachmentPreview.dispose();floorEvents.disconnect();controller.extensions.dispose();controller.scriptSync.dispose();
    actionPanelSize.disconnect();
    controller.close();
@@ -737,6 +784,15 @@ roomOverlay.sheet.addEventListener('change',event=>{
    stopLayer();panel.remove();css.remove();
   },
  };
+ const presenceTimer=host.setInterval(()=>{
+  if(disposed||panel.hidden||doc.hidden||controller.view||controller.browsing||busy)return;
+  const rows=controller.library.list();
+  for(const el of content.querySelectorAll<HTMLElement>('[data-room-row]')){
+    const row=rows.find(row=>row.id===el.dataset.roomRow);
+    const last=row&&controller.presence.get(row.id);
+    if(row?.role==='guest'&&!row.ended&&!last?.pending&&Date.now()-(last?.at??0)>10000)void controller.probeRoom(row);
+  }
+ },1500);
  const onPageHide=()=>instance.dispose();
  host[key]=instance;
  host.MieMieMultiplayerLobby=rounds;

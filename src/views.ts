@@ -2,7 +2,7 @@ import {toolIcon} from './tool-window';
 import {sceneFields} from './room.mjs';
 import {maskActionSegments,ownHiddenActionText,parseActionSegments} from './action-segments.mjs';
 export const escape=(s:unknown)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
-export const button=(action:string,label:string,disabled=false,kind='')=>`<button type="button" data-act="${action}" class="${kind}" ${disabled?'disabled':''}>${label}</button>`;
+export const button=(action:string,label:string,disabled=false,kind='')=>`<button type="button" data-act="${escape(action)}" class="${kind}" ${disabled?'disabled':''}>${label}</button>`;
 const gameRoomButton=()=>`<button type="button" class="mm-game-entry" data-act="open:games" aria-haspopup="dialog">
  <span class="mm-game-entry-mark" aria-hidden="true"></span>游戏室</button>`;
 export const phaseName={lobby:'队伍集结','host-action':'房主行动',actions:'队友行动',ready:'准备生成',generating:'剧情生成中',error:'等待重试',ended:'已结束'};
@@ -22,7 +22,11 @@ export function actionPreview(draft:string){
  catch{return '请用成对的 ~~ 标记隐藏段落';}
 }
 export function mapProgressLabel(sync:any){
- return sync?.parts.length?'正在下载地图 · '+Math.floor(sync.parts.length/sync.total*100)+'%':'正在等待房主发送地图…';
+ if(sync?.receivedBytes!==undefined){
+  if(!sync.resourceBytes)return '正在读取房间资源清单…';
+  return '正在同步房间资源 · '+Math.min(100,Math.floor(sync.receivedBytes/sync.resourceBytes*100))+'%';
+ }
+ return sync?.parts?.length?'正在下载地图 · '+Math.floor(sync.parts.length/sync.total*100)+'%':'正在等待房主发送地图…';
 }
 type PersonaChoice={id:string,name:string,description:string};
 export type RoomPage =
@@ -33,11 +37,37 @@ export type RoomPage =
 export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vision'|'script-sync'|'identity',string>){
  const emblem=(icon:keyof typeof icons)=>`<span class="mm-crest-icon" aria-hidden="true">${icons[icon]}</span>`;
  const input=(name:string,placeholder:string,area=false)=>area?`<textarea data-field="${name}" aria-label="${placeholder}" placeholder="${placeholder}">${escape(drafts[name])}</textarea>`:`<input data-field="${name}" aria-label="${placeholder}" value="${escape(drafts[name])}" placeholder="${placeholder}" ${['password','resumePassword'].includes(name)?'type="password" autocomplete="off" maxlength="64"':''}>`;
+ function resources(c:any,groups:any[],roomId:string){
+  return (groups??[]).map((g,gi)=>`<details data-detail="resources-${gi}"><summary>${escape(g.title)} · ${g.items.length}</summary>
+    ${g.items.map((item,ix)=>`<details class="mm-resource ${item.active===false?'mm-inactive':''}" data-detail="resource-${gi}-${ix}">
+     <summary>${escape(item.kind)} · ${escape(item.name)} ${item.active===false?'（已停用）':''}</summary>
+     ${button('resource-detail:'+gi+':'+ix,'查看内容',false,'mm-text-button')}
+     ${c.resourceDetail===item?'<pre>'+escape(JSON.stringify(item.data,null,2))+'</pre>':''}
+     </details>`).join('')}
+    </details>`).join('')+(groups?.length?button('import-map:'+roomId,'导入我的酒馆',false,'mm-text-button'):'');
+ }
+ function library(c:any,busy:boolean){
+  const rows=c.library.list();
+  if(!rows.length)return '';
+  if(c.browsing)return `<section class="mm-history"><h2>${escape(c.browsing.title)} · 同步中心</h2>${resources(c,c.browsing.groups,c.browsing.id)}${button('library-back','返回我的房间')}</section>`;
+  const pageSize=6, pages=Math.ceil(rows.length/pageSize);
+  const page=c.libraryPage=Math.max(0,Math.min(c.libraryPage??0,pages-1));
+  return `<section class="mm-history"><h2>我的房间</h2>${rows.slice(page*pageSize,(page+1)*pageSize).map(row=>{
+    const host=row.role==='host',status=c.presence.get(row.id);
+    const online=status?.state==='online'&&Date.now()-status.at<20000;
+    const label=row.ended?'已结束':host?'可主持':online?'主机在线':status?.pending?'检测中':status?.state==='offline'?'主机离线':'暂时无法确认';
+    return `<article class="mm-library-room" data-room-row="${escape(row.id)}"><strong>${escape(row.title)}</strong> <small>${host?'主机':'联机者'} · ${label}</small>
+      ${row.needsPassword&&online?input('resumePassword','输入原房间密码'):''}
+      <div>${button('resume-room:'+row.id,'返回房间',busy||row.ended||!host&&!online)}${button('browse-room:'+row.id,'查看房间资源',busy)}${button('delete-room:'+row.id,'删除本地房间',busy,'mm-text-button')}</div></article>`;
+  }).join('')}${pages>1?button('library-prev','上一页',page===0)+button('library-next','下一页',page+1===pages):''}</section>`;
+ }
  function entry(c:any,busy:boolean,entryTab:string,canHost:boolean){
  const guestResume=c.guestResume.get(),hostResume=c.getHostResume();
+ if(c.browsing)return library(c,busy);
  return `
  <div class="mm-entry-hero"><div class="mm-crest" aria-hidden="true"><span>咩</span></div><div class="mm-eyebrow">MIEMIE · MULTIPLAYER ROLEPLAY</div><h1>集结，进入你的故事</h1><p>2—4 位玩家 · 同一个世界 · 各自的命运</p></div>
- ${guestResume||hostResume?`<section class="mm-resume" aria-label="继续上次联机">
+ ${library(c,busy)}
+ ${!c.library.list().length&&(guestResume||hostResume)?`<section class="mm-resume" aria-label="继续上次联机">
   ${guestResume?`<div><strong>继续作为来宾</strong>${guestResume.needsPassword?input('resumePassword','输入原房间密码'):''}${button('resume-guest','重新加入原房间',busy)}</div>`:''}
   ${hostResume?`<div><strong>${escape(hostResume.title)} · 第 ${escape(hostResume.round)} 回合</strong>${button('restore','恢复房主存档',busy)}</div>`:''}
  </section>`:''}
@@ -55,7 +85,7 @@ export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vis
  `<div class="mm-form-columns mm-create-fields">
    <label>房间名称${input('title','为这次冒险命名')}</label>
    <label>入房密码 · 选填${input('password','无密码可留空')}</label>
-  </div><label class="mm-intro-field">房间介绍 · 选填<textarea data-field="intro" maxlength="${sceneFields[0][2]}" aria-label="房间介绍" placeholder="队友入房后可看到">${escape(drafts.intro)}</textarea></label>${button('host',busy?'正在创建…':'创建房间',busy||!canHost,'primary mm-wide')}${!canHost?'<p class="mm-fine-print" role="status">请先在酒馆打开单个角色的聊天。</p>':''}<p class="mm-fine-print">席位数量在房间内设置。</p>`}
+  </div><label>开局方式<select data-field="historyMode">${[['opening','从选定开场白新开'],['private','从当前剧情继续 · 历史仅供房主生成'],['shared','从当前剧情继续 · 向成员展示已有楼层']].map(([id,label])=>`<option value="${id}" ${(drafts.historyMode||'opening')===id?'selected':''}>${label}</option>`).join('')}</select></label><label class="mm-intro-field">房间介绍 · 选填<textarea data-field="intro" maxlength="${sceneFields[0][2]}" aria-label="房间介绍" placeholder="队友入房后可看到">${escape(drafts.intro)}</textarea></label>${button('host',busy?'正在创建…':'创建房间',busy||!canHost,'primary mm-wide')}${!canHost?'<p class="mm-fine-print" role="status">请先在酒馆打开单个角色的聊天。</p>':''}<p class="mm-fine-print">席位数量在房间内设置。</p>`}
  <details data-detail="network" class="mm-network"><summary>高级连接设置</summary><div class="mm-network-options" role="group" aria-label="加入方式">${(['short','long'] as const).map(mode=>`<button type="button" data-act="join-mode:${mode}" aria-pressed="${drafts.joinMode===mode}">${mode==='short'?'6 位房间号 + 可选密码':'兼容旧版长邀请码'}</button>`).join('')}</div><p>默认尝试直连。房主和来宾可在这里粘贴 TURN 服务的连线配置，遇到网络限制时会自动尝试中继。</p>${input('network','网络配置 JSON',true)}</details></div>`;}
  function takeoverSeats(c:any,busy:boolean){
   if(c.mode!=='guest'||!c.connected||c.view||['lobby','generating','ended'].includes(c.seatPhase))return '';
@@ -94,8 +124,13 @@ export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vis
 
  function roomMap(c:any){
   const sync=c.mapSync;
-  if(c.mode==='host')return c.view.map&&!c.view.mapsReady?'<p class="mm-session-pause" role="status">等待队友同步地图资源。</p>':'';
+  if(c.mode==='host'){
+   const choices=c.room&&c.adapter.openingChoices?.(c.room.state);
+   const picker=choices?`<label>开场白<select data-host-opening ${c.view.phase==='generating'?'disabled':''}>${choices.options.map((_,i)=>`<option value="${i}" ${choices.index===i?'selected':''}>第 ${i+1} 条</option>`).join('')}</select></label>`:'';
+   return picker+(c.view.map&&!c.view.mapsReady?'<p class="mm-session-pause" role="status">等待队友同步地图资源。</p>':'');
+  }
   if(!c.view.map)return '';
+  if(sync?.state==='ready'&&c.mapChat?.isolated)return button('open:scripts','房间资源',false,'mm-text-button');
   if(sync?.state==='ready')return '<p class="mm-fine-print">地图已同步 · 联机对话已打开</p>';
   if(sync?.state==='enable-assets')return '<div class="mm-session-pause" role="status">联机对话已打开。请在酒馆启用随包脚本与正则。'+button('map-check','检查启用状态',false,'mm-text-button')+'</div>';
   if(sync?.state==='refreshing-assets')return '<p class="mm-session-pause" role="status">正在刷新联机对话的正则显示…</p>';
@@ -103,16 +138,20 @@ export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vis
   if(sync?.state==='error')return '<div class="mm-session-pause" role="status">'+escape(sync.error)+button('map-retry','重新同步地图',false,'mm-text-button')+'</div>';
   if(sync?.state==='confirm'){
    const assets=sync.assets, scripts=assets.scripts.slice(0,8);
-   return '<div class="mm-session-pause"><p>已收到「'+escape(sync.map.card.data.name)+'」的角色卡及 '+sync.map.books.length+' 本世界书。随包脚本可在你的酒馆中运行。</p>'+
+   return '<div class="mm-session-pause"><p>已收到「'+escape(sync.map.card.data.name)+'」的角色卡及 '+sync.map.books.length+' 本世界书。资源只保存到本房间。</p>'+
     (scripts.length?'<p>'+scripts.map(escape).join('、')+(assets.scripts.length>scripts.length?' 等 '+assets.scripts.length+' 个脚本':'')+'</p>':'')+
+    (assets.globalRegexCount?'<p>'+assets.globalRegexCount+' 条全局正则</p>':'')+
     (assets.regexCount?'<p>'+assets.regexCount+' 条角色正则</p>':'')+
     (assets.preset?'<p>预设「'+escape(assets.preset)+'」'+(assets.presetRegexes?' · '+assets.presetRegexes+' 条预设正则':'')+'</p>':'')+
-    button('map-confirm','确认并打开联机对话',false,'primary')+'</div>';
+    (c.adapter.localCards&&!c.mapChat?(()=>{const cards=c.adapter.localCards(sync.map.card.data.name),preferred=cards.find(x=>x.selected)??cards.find(x=>x.active);
+      return '<label>联机聊天存放于 <select data-room-character>'+cards.map(x=>'<option value="'+escape(x.avatar)+'" '+(x===preferred?'selected':'')+'>'+escape(x.name)+'</option>').join('')+'</select></label>';})():'')+
+    button('map-confirm','确认使用房间资源',false,'primary')+'</div>';
   }
-  const label=['checking','verifying'].includes(sync?.state)?'正在校验地图资源…':sync?.state==='installing'?'正在将地图导入酒馆…':mapProgressLabel(sync);
+  const label=['checking','verifying'].includes(sync?.state)?'正在校验地图资源…':sync?.state==='installing'?'正在准备房间资源…':mapProgressLabel(sync);
   return '<p class="mm-session-pause" role="status"><span data-map-progress>'+label+'</span></p>';
  }
  function linkedChat(c:any,busy:boolean){
+
   const chat=c.linkedHostChat();
   const away=chat&&(c.mode==='host'?c.view.hostChatPaused:!c.adapter.matchesChat(c.chatBinding()));
   const shortcut=(page:string,icon:keyof typeof icons,title:string,summary:string)=>button('open:'+page,
@@ -130,7 +169,7 @@ export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vis
    </div>
    <div class="mm-room-entries" role="group" aria-label="房间设置">
     ${shortcut('visibility','vision','行动可见性',actionModeNames[c.view.actionVisibility]||actionModeNames.public)}
-    ${shortcut('scripts','script-sync','脚本同步',(c.view.scripts?.length??0)+' 个已启用')}
+    ${shortcut('scripts','script-sync','同步中心','房间资源与脚本同步')}
    </div>
   </section>`;
  }
@@ -192,27 +231,27 @@ export function createViews(drafts:any,icons:Record<'vision'|'shadow'|'split-vis
  </div>`:''}
  ${v.phase==='lobby'?`<div class="mm-launch-match"><p><span class="mm-ready-count">${ready} / ${players.length}</span> 已准备 · 至少 2 人开始</p>${v.startAt&&c.connected?`<div class="mm-start-countdown" role="timer" aria-label="开局倒计时"><span>自动开始</span><strong data-start-countdown>${startSeconds(v.startAt)}</strong><span>秒</span></div>`:''}<div class="mm-row">${button('ready',me?.ready?'取消准备':'准备就绪',(!c.connected||(!isHost&&!!v.map&&c.mapSync?.state!=='ready')),'mm-ready-button')}${isHost?button('start',v.startAt?'立即开始':'开始故事',busy||v.hostChatPaused||v.mapsReady===false||players.length<2||ready!==players.length,'primary'):''}</div></div>`:`<div class="mm-in-session"><span class="mm-eyebrow">SESSION IN PROGRESS</span><h3>故事已经开始</h3><p>打开联机对话后，可在酒馆输入区提交行动。</p></div>`}
  ${isHost?c.pending.map((p,i)=>`<div class="mm-message">有人申请接管 user${p.seat}${button('approve:'+i,'批准接管')}</div>`).join(''):''}
- <div class="mm-room-exit">${isHost?button('end','结束联机',false,'mm-text-button'):button('leave','离开房间',busy,'mm-text-button')}${!isHost&&!c.connected?button('reconnect','立即重连'):''}<span>${v.phase==='lobby'?(isHost?'点击空位锁定或解锁':'点击空位可换位，换位后请重新准备'):'角色与剧情由房主同步'}</span></div>`;}
+ <div class="mm-room-exit">${isHost?button('suspend-host','离开房间',busy)+button('end','永久结束本局',false,'mm-text-button'):button('leave','离开房间',busy,'mm-text-button')}${!isHost&&!c.connected?button('reconnect','立即重连'):''}<span>${v.phase==='lobby'?(isHost?'点击空位锁定或解锁':'点击空位可换位，换位后请重新准备'):'角色与剧情由房主同步'}</span></div>`;}
  function scriptSync(c:any,full=false){
   const {scripts=[],processors=[]}=c.view;
   if(!scripts.length&&!processors.length)return full?'<p class="mm-fine-print">当前房间没有启用的脚本。</p>':'';
   const states={idle:'本回合未开始',waiting:'等待前序脚本',running:'进行中',done:'本回合结束',failed:'处理失败'};
   const scopes={character:'角色卡',preset:'预设',global:'全局'};
   const rows=`
-   ${scripts.map(s=>`<p><strong>${escape(s.name)}</strong><small>${scopes[s.scope]} · ${s.scope==='global'?'各端本地运行':c.mode==='host'?(c.view.mapsReady?'已同步':'等待同步'):(c.mapSync?.state==='ready'?'已同步':'同步中')}</small></p>`).join('')}
+   ${(full?[]:scripts).map(s=>`<p><strong>${escape(s.name)}</strong><small>${scopes[s.scope]} · ${s.scope==='global'?'各端本地运行':c.mode==='host'?(c.view.mapsReady?'已同步':'等待同步'):(c.mapSync?.state==='ready'?'已同步':'同步中')}</small></p>`).join('')}
    ${processors.length?'<h3>同步前需等待</h3>':''}${processors.map(p=>`<p><strong>${escape(p.name)}</strong><small>${!p.enabled?'本房间已停用':!p.available?'脚本自动处理未启用':states[p.state]}</small>${c.mode==='host'?button('processor:'+p.id,p.enabled?'停用':'启用',c.view.phase==='generating','mm-text-button'):''}</p>`).join('')}`;
   return full?`<div class="mm-script-sync mm-script-list">${rows}</div>`:
    `<details class="mm-history mm-script-sync" data-detail="scripts"><summary>脚本同步 <small>${scripts.length} 个已启用</small></summary>${rows}</details>`;
  }
  function roomSettings(c:any,page:RoomPage,busy:boolean,notice:string){
   const detail=page.kind==='persona'?page.personas.find(persona=>persona.id===page.detail):null;
-  const title=page.kind==='visibility'?'行动可见性':page.kind==='scripts'?'脚本同步':page.kind==='intro'?'房间介绍':detail?'身份描述':'更换身份';
+  const title=page.kind==='visibility'?'行动可见性':page.kind==='scripts'?'同步中心':page.kind==='intro'?'房间介绍':detail?'身份描述':'更换身份';
   const icon=page.kind==='visibility'?'vision':page.kind==='scripts'?'script-sync':'identity';
   const editable=page.kind==='persona'?!detail&&page.personas.length>0:page.kind==='visibility'&&c.mode==='host'&&c.view.phase==='lobby';
   const body=page.kind==='persona'?detail
    ? `<div class="mm-room-description"><h3>${escape(detail.name)}</h3><p>${escape(detail.description||'此身份暂无描述。')}</p></div>`
    : roomPersonaPicker(c,page): page.kind==='visibility'?actionModeSettings(c,busy,page.selected)
-   :page.kind==='intro'?`<div class="mm-room-description"><p>${escape(roomIntro(c.view.scene))}</p></div>`:scriptChannels(c)+scriptSync(c,true)+extensionSync(c);
+   :page.kind==='intro'?`<div class="mm-room-description"><p>${escape(roomIntro(c.view.scene))}</p></div>`:resources(c,c.inventory,c.view.id)+scriptChannels(c)+scriptSync(c,true)+extensionSync(c);
   return `<div class="mm-room-sheet-head">
     ${emblem(icon)}<h2 id="mm-room-page-title" tabindex="-1">${title}</h2>
     ${page.kind==='scripts'?`<small>${c.view.scripts?.length??0} 个已启用</small>`:''}

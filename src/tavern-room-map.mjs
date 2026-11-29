@@ -1,13 +1,26 @@
-import {createRoomMapStore,decodeRoomMap,encodeRoomMap,fromBase64,resourceHash,roomMapAssets,toBase64,shareCard,sharePreset,retainLocalScriptData} from './room-map.mjs';
+import {PRODUCT_IDENTITY} from '../product.mjs';
+import {roomResources} from './room-session.mjs';
+import {activeRegexes,createRoomMapStore,resourceHash,fromBase64,toBase64,shareCard,sharePreset} from './room-map.mjs';
 
 function bookContent(book) {
   const {miemie_lobby_map,miemie_lobby_room,...data} = book;
   return data;
 }
 
+// TT can return HTTP 500 for a file that does not exist. Query the native
+// per-character listing first; a failed read of a listed file must not overwrite it.
+export async function readListedChat(read,ref){
+  const files=await read('/api/characters/chats',{avatar_url:ref.avatar_url,simple:true});
+  if(!files||typeof files!=='object'||files.error)throw Error('暂时无法读取酒馆对话列表');
+  if(!Object.values(files).some(file=>file?.file_id===ref.file_name||file?.file_name===ref.file_name+'.jsonl'))return [];
+  const chat=await read('/api/chats/get',ref);
+  if(!Array.isArray(chat)||!chat.length)throw Error('已有同名对话，无法核验房间归属');
+  return chat;
+}
+
 export function createTavernMapAdapter(host, context, helper) {
   const store = createRoomMapStore(host.indexedDB);
-  let presetLease;
+
 
   async function request(path, payload) {
     const headers = {...context().getRequestHeaders()};
@@ -16,9 +29,10 @@ export function createTavernMapAdapter(host, context, helper) {
     const response = await host.fetch(path, {
       method:'POST',headers,body:multipart ? payload : JSON.stringify(payload),
     });
-    if (!response.ok) throw Error('酒馆资源同步接口返回 ' + response.status);
+    if (!response.ok) throw Error('酒馆资源同步失败（'+path+'，'+response.status+'）');
     return response;
   }
+  const readJson=async(path,body)=>(await request(path,body)).json();
   const readBook = async name => (await request('/api/worldinfo/get',{name})).json();
 
   async function readCard(avatar) {
@@ -51,326 +65,251 @@ export function createTavernMapAdapter(host, context, helper) {
     if (!ref?.avatar || /[/\\]/.test(ref.avatar)) throw Error('请先打开有效角色卡的对话');
     const links = helper?.getCharWorldbookNames?.(ref.avatar);
     if (!links || typeof helper?.getChatWorldbookName !== 'function') throw Error('地图同步需要酒馆助手 4.11.3');
-    const bookLinks = {primary:links.primary || null,additional:links.additional || [],chat:helper.getChatWorldbookName('current') || null};
-    const names = [...new Set([bookLinks.primary,...bookLinks.additional,bookLinks.chat].filter(Boolean))].sort();
+    const bookLinks = {primary:links.primary || null,additional:links.additional || [],chat:helper.getChatWorldbookName('current') || null,global:helper.getGlobalWorldbookNames?.() ?? []};
+    const names = [...new Set([bookLinks.primary,...bookLinks.additional,...bookLinks.global,bookLinks.chat].filter(Boolean))].sort();
     const presetName = context().mainApi === 'openai' && helper.getLoadedPresetName?.();
     const preset = presetName && helper.getPreset ? {name:presetName,data:sharePreset(helper.getPreset('in_use'))} : null;
     const [card,avatar,books] = await Promise.all([
       readCard(ref.avatar),readAvatar(ref.avatar),
       Promise.all(names.map(async name => ({name,data:bookContent(await readBook(name))}))),
     ]);
-    return {schema:1,roomId,card:shareCard(card),avatar,books,links:bookLinks,...(preset?{preset}:{})};
+    const c = context(), first = c.chat?.[0];
+    if(c.characters?.[c.characterId]?.avatar!==ref.avatar || c.getCurrentChatId()!==ref.chatId) throw Error('房主已切换对话，请返回联机对话');
+    const opening=first && !first.is_user && !first.is_system && !first.extra?.miemie_lobby_result && typeof first.mes==='string' ? first.mes : '';
+    const settings=c.extensionSettings??{};
+    const flags=settings.preset_allowed_regex;
+    if(helper.isCharacterTavernRegexesEnabled?.()===false && card.data.extensions)delete card.data.extensions.regex_scripts;
+    if(preset && flags && !flags[c.mainApi]?.includes(presetName))preset.data.extensions.regex_scripts=[];
+    const globalRegexes=activeRegexes(settings.regex);
+    function activeScripts(items){
+      return (items??[]).filter(item=>item.enabled!==false && item.id!==PRODUCT_IDENTITY.scriptId)
+        .map(item=>Array.isArray(item.scripts)?{...item,scripts:activeScripts(item.scripts)}:item);
+    }
+    const globalScripts=activeScripts(helper.getScriptTrees?.({type:'global'}));
+    const sharedHistory=c.chatMetadata?.miemie_room_id===roomId ? c.chatMetadata.miemie_shared_history : undefined;
+    return {schema:1,roomId,opening,...(sharedHistory?{sharedHistory}:{}),globalScripts,globalRegexes,card:shareCard(card),avatar,books,links:bookLinks,...(preset?{preset}:{})};
   }
 
-  async function findLocalRoomMap(roomId, descriptor, isCurrent) {
-    const resources = descriptor.resources;
-    if (!resources || typeof resources.card!=='string' || !Array.isArray(resources.books) || resources.books.length>64) return null;
-    const names = helper.getWorldbookNames();
-    if (!resources.books.every(name=>typeof name==='string'&&names.includes(name))) return null;
-    const candidates = context().characters.filter(card=>card.name===resources.card).slice(0,8);
-    if (!candidates.length) return null;
-    const books = await Promise.all(resources.books.map(async name=>({name,data:bookContent(await readBook(name))})));
-    const preset = resources.preset;
-    const possiblePresets = !preset ? [null] : helper.getPresetNames?.().includes(preset)
-      ? [helper.getLoadedPresetName()===preset?'in_use':preset,preset].filter((name,index,names)=>names.indexOf(name)===index)
-      : [];
-    for (const candidate of candidates) {
-      if (!isCurrent()) return null;
-      const [card,avatar] = await Promise.all([readCard(candidate.avatar),readAvatar(candidate.avatar)]);
-      for (const name of possiblePresets) {
-        const map = {schema:1,roomId,card:shareCard(card),avatar,books,links:resources.links,
-          ...(name?{preset:{name:preset,data:sharePreset(helper.getPreset(name))}}:{})};
-        const wire = await encodeRoomMap(map);
-        if (wire.descriptor.hash===descriptor.hash) return decodeRoomMap(descriptor,wire.data);
-      }
-    }
-    return null;
-  }
-
-  async function installBook(book, roomId, check) {
-    const desired = await resourceHash(book.data);
-    const names = helper.getWorldbookNames();
-    const namesToTry = [book.name,book.name + ' · 联机 ' + roomId.slice(0,8)];
-    for (const name of namesToTry) {
-      if (names.includes(name)) {
-        const current = await readBook(name);
-        if (await resourceHash(bookContent(current))===desired) return name;
-        if (current.miemie_lobby_room!==roomId && await store.get('pending:'+name)!==roomId) continue;
-      } else {
-        check();
-        await store.put('pending:'+name,roomId);
-        if (!await helper.createWorldbook(name,[])) continue;
-      }
-      check();
-      await context().saveWorldInfo(name,{...book.data,miemie_lobby_room:roomId},true);
-      await store.remove('pending:'+name);
-      return name;
-    }
-    throw Error('已有同名世界书，无法安全更新「'+book.name+'」');
-  }
-
-  async function installPreset(preset, roomId, check, previous) {
-    if (!preset) return null;
-    if (!helper.getPreset || !helper.getPresetNames || !helper.createOrReplacePreset) throw Error('当前酒馆助手无法导入联机预设');
-    const normalized = sharePreset(preset.data);
-    const hash = await resourceHash(normalized);
-    const names = helper.getPresetNames();
-    const alias = preset.name + ' · 联机 ' + roomId.slice(0,8);
-    for (const name of [preset.name,alias]) {
-      const key = 'preset:'+name;
-      if (name==='in_use') continue;
-      const owned = await store.get(key)===roomId;
-      const local = names.includes(name) ? helper.getPreset(name) : null;
-      if (local && await resourceHash(sharePreset(local))===hash
-        && (!owned || previous?.presetName!==name || previous?.localScriptData)) return name;
-      if (local && !owned) continue;
-      check();
-      const shared=structuredClone(normalized);
-      if(local&&previous?.localScriptData&&previous.presetName===name)
-        shared.extensions=retainLocalScriptData(shared.extensions,local.extensions);
-      await store.put(key,roomId);
-      await helper.createOrReplacePreset(name,shared);
-      return name;
-    }
-    throw Error('已有同名预设，无法安全更新「'+preset.name+'」');
-  }
-
-  function changeApi(api) {
-    const selector = host.document.querySelector('#main_api');
-    if (!selector || !Array.from(selector.options).some(option=>option.value===api)) return false;
-    selector.value=api;
-    selector.dispatchEvent(new host.Event('change',{bubbles:true}));
-    return context().mainApi===api;
-  }
-
-  function openMapPreset(binding, force = false) {
-    if (!binding?.presetName || !helper.loadPreset) return;
-    if (presetLease?.name!==binding.presetName) {
-      releaseMapPreset();
-      presetLease = {name:binding.presetName,previous:helper.getLoadedPresetName(),api:context().mainApi};
-    }
-    if (context().mainApi!=='openai'&&!changeApi('openai')) throw Error('无法为联机对话应用聊天补全预设');
-    if (binding.presetRegexes) {
-      const c = context(), settings = c.extensionSettings;
-      settings.preset_allowed_regex ??= {};
-      settings.preset_allowed_regex.openai ??= [];
-      if (!settings.preset_allowed_regex.openai.includes(binding.presetName)) {
-        settings.preset_allowed_regex.openai.push(binding.presetName);
-        c.saveSettingsDebounced();
-      }
-    }
-    if (force || helper.getLoadedPresetName()!==binding.presetName) {
-      if (!helper.loadPreset(binding.presetName)) throw Error('无法加载联机预设');
-    }
-  }
-
-  function releaseMapPreset() {
-    const lease = presetLease;
-    presetLease = null;
-    if (lease?.previous && lease.previous!==lease.name && helper.getLoadedPresetName()===lease.name) helper.loadPreset(lease.previous);
-    if (lease?.api && lease.api!=='openai' && context().mainApi==='openai') changeApi(lease.api);
-  }
-
-  function refreshMapPreset(binding, inLinkedChat) {
-    if (!inLinkedChat) releaseMapPreset();
-    else if (!presetLease && binding?.presetName) {
-      openMapPreset(binding);
-      const lease=presetLease;
-      if(binding.presetRegexes) void redrawRoomRegexes(binding,{enablePresetRegexes:true},()=>presetLease===lease)
-        .catch(error=>console.warn('[咩咩联机大厅] 预设正则刷新失败',error.message));
-    }
-  }
-
-  async function redrawRoomRegexes(binding, assets, isCurrent) {
-    if(!assets.enableRegexes && !assets.enablePresetRegexes)return;
-    const {avatar,chatId}=binding.chatRef;
-    const onChat=()=>{
-      const c=context();
-      return isCurrent()&&c?.getCurrentChatId?.()===chatId&&c.characters?.[c.characterId]?.avatar===avatar&&!c.groupId;
-    };
-    if(!onChat())return;
-    if(assets.enablePresetRegexes){
-      const rules=name=>JSON.stringify(helper.getPreset(name)?.extensions?.regex_scripts??[]);
-      const expected=rules(binding.presetName);
-      const deadline=Date.now()+4000;
-      // SillyTavern selects the preset before its async hooks apply the regex rules.
-      while(onChat() && (helper.getLoadedPresetName()!==binding.presetName || rules('in_use')!==expected)){
-        if(Date.now()>=deadline)throw Error('酒馆尚未应用联机预设正则，请重试刷新');
-        await new Promise(resolve=>setTimeout(resolve,25));
-      }
-    }
-    if(!onChat())return;
+  function localCards(name) {
     const c=context();
-    if(typeof c.updateMessageBlock!=='function')throw Error('当前酒馆无法刷新联机对话的正则显示');
-    // Use Tavern's formatter on the mounted floors and keep the live chat in memory.
-    for(const node of host.document.querySelectorAll('#chat > .mes[mesid]')){
-      const index=Number(node.getAttribute('mesid'));
-      const message=c.chat[index];
-      if(message)c.updateMessageBlock(index,message);
+    return c.characters.map((card,index)=>({avatar:card.avatar,name:card.name,
+      selected:card.name===name,active:String(index)===String(c.characterId)}));
+  }
+  const refsKey='mm-lobby-owned-chats-v1';
+  const ownedRefs=()=>JSON.parse(host.localStorage.getItem(refsKey)??'[]');
+  function rememberChat(roomId,ref){
+    if(!ref||context().chatMetadata?.miemie_room_id!==roomId)return;
+    const refs=ownedRefs();
+    if(refs.some(r=>r.roomId===roomId&&r.avatar===ref.avatar&&r.chatId===ref.chatId))return;
+    host.localStorage.setItem(refsKey,JSON.stringify([...refs,{roomId,...ref}]));
+  }
+  function listFilter(){
+    const c=context(),active=c?.characters?.[c.characterId]?.avatar;
+    const selectors=[];
+    for(const {avatar,chatId} of ownedRefs()){
+      const attr=value=>host.CSS.escape(value);
+      selectors.push('.recentChat[data-avatar="'+attr(avatar)+'"][data-file="'+attr(chatId)+'"]');
+      if(!c?.groupId&&avatar===active)for(const file of [chatId,chatId+'.jsonl'])
+        selectors.push('#select_chat_div .select_chat_block_wrapper:has(.select_chat_block[file_name="'+attr(file)+'"])');
+    }
+    return selectors.length?selectors.join(',')+'{display:none!important}':'';
+  }
+  async function openRef(ref,current){
+    const c=context(),index=c.characters.findIndex(card=>card.avatar===ref.avatar);
+    if(index<0)throw Error('找不到承载房间对话的本地角色');
+    if(!current())return;
+    if(String(c.characterId)!==String(index))await c.selectCharacterById(index,{switchMenu:false});
+    if(current()&&context().getCurrentChatId()!==ref.chatId)await context().openCharacterChat(ref.chatId);
+  }
+  async function createHostChat(roomId,ref,historyMode,isCurrent){
+    const c=context();
+    const selected=()=>isCurrent()&&context().getCurrentChatId()===ref.chatId&&context().characters[context().characterId]?.avatar===ref.avatar;
+    if(!selected())throw Error('请返回用于开房的对话');
+    const source=c.chat, continuing=historyMode==='private'||historyMode==='shared';
+    const first=source[0];
+    const rows=continuing?structuredClone(source):first&&!first.is_user&&!first.is_system?[structuredClone(first)]:[];
+    const metadata=continuing?structuredClone(c.chatMetadata??{}):{};
+    if(c.chatMetadata?.world_info)metadata.world_info=c.chatMetadata.world_info;
+    delete metadata.main_chat;
+    delete metadata.miemie_lobby_branch;
+    delete metadata.miemie_shared_history;
+    metadata.integrity=crypto.randomUUID();
+    metadata.miemie_room_id=roomId;
+    if(historyMode==='shared')metadata.miemie_shared_history=rows.slice(1).filter(m=>!m.is_system)
+      .map(m=>({name:String(m.name??''),is_user:!!m.is_user,mes:String(m.mes??'')}));
+    const chatId='联机 · '+roomId;
+    const path={avatar_url:ref.avatar,file_name:chatId};
+    const existing=await readListedChat(readJson,path);
+    if(existing?.length)throw Error('已有同名对话，无法创建房间');
+    if(!selected())throw Error('开房时已切换对话');
+    const chat=[{user_name:c.name1,character_name:c.name2,chat_metadata:metadata},...rows];
+    await request('/api/chats/save',{...path,ch_name:c.name2,chat});
+    if(!selected())throw Error('联机对话已创建，但当前对话已经切换');
+    await c.openCharacterChat(chatId);
+    if(context().chatMetadata?.miemie_room_id!==roomId)throw Error('未能打开房间专属对话');
+    rememberChat(roomId,{avatar:ref.avatar,chatId});
+    return {avatar:ref.avatar,chatId};
+  }
+  function syncGuestOpening(binding){
+    const c=context(),ref=binding.chatRef,row=c?.chat?.[0];
+    if(!binding.isolated||c?.groupId||c?.chatMetadata?.miemie_room_id!==binding.roomId||
+       c.characters[c.characterId]?.avatar!==ref?.avatar||c.getCurrentChatId()!==ref.chatId||
+       row?.extra?.miemie_room_opening!==binding.roomId||row.mes===binding.opening)return;
+    row.mes=binding.opening;
+    if(Array.isArray(row.swipes))row.swipes[row.swipe_id??0]=binding.opening;
+    c.updateMessageBlock(0,row);
+    return c.saveChat();
+  }
+  async function installRoomMap(map,hash,isCurrent,linked,choice) {
+    const resources=roomResources(map),key='isolated:'+map.roomId;
+    const cached=await store.get(key),c=context();
+    const cards=localCards(resources.character);
+    const avatar=linked?.chatRef?.avatar??cached?.chatRef?.avatar??choice??cards.find(c=>c.selected)?.avatar??cards.find(c=>c.active)?.avatar;
+    if(!cards.some(c=>c.avatar===avatar))throw Error('请先选择存放联机对话的本地角色，再同步房间资源');
+    const ref=linked?.chatRef??cached?.chatRef??{avatar,chatId:'联机 · '+map.roomId};
+    const original=c.characters[c.characterId]?.avatar&&c.getCurrentChatId()?{avatar:c.characters[c.characterId].avatar,chatId:c.getCurrentChatId()}:null;
+    const previous=cached?.previous??original;
+    const path={avatar_url:ref.avatar,file_name:ref.chatId};
+    if(!isCurrent())throw Error('已退出房间');
+    const prior=await readListedChat(readJson,path);
+    if(!isCurrent())throw Error('已退出房间');
+    if(!prior?.length){
+      const chat=[{user_name:'unused',character_name:resources.character,chat_metadata:{integrity:crypto.randomUUID(),miemie_room_id:map.roomId}},
+       {name:resources.character,is_user:false,is_system:false,send_date:new Date().toISOString(),mes:resources.opening,extra:{miemie_room_opening:map.roomId}},...(map.sharedHistory??[]).map(m=>({name:m.name,is_user:m.is_user,is_system:false,mes:m.mes,send_date:new Date().toISOString()}))];
+      await request('/api/chats/save',{...path,ch_name:resources.character,chat});
+    }else if(prior[0]?.chat_metadata?.miemie_room_id!==map.roomId)throw Error('已有同名原生对话，已保留其内容');
+    if(!isCurrent())throw Error('已退出房间');
+    await store.put(key,{hash,map,chatRef:ref,previous});
+    if(!linked)await openRef(ref,isCurrent);
+    const binding={...resources,hash,chatRef:ref,binding:ref.avatar+':'+ref.chatId};
+    if(isCurrent()){
+      rememberChat(map.roomId,ref);
+      await syncGuestOpening(binding);
+    }
+    return binding;
+  }
+  async function verifyRoomMap(roomId,hash,isCurrent,linked) {
+    const saved=await store.get('isolated:'+roomId);
+    if(saved?.hash!==hash||!saved.chatRef||!isCurrent())return null;
+    const ref=linked?.chatRef??saved.chatRef;
+    const data=await (await request('/api/chats/get',{avatar_url:ref.avatar,file_name:ref.chatId})).json();
+    if(data?.[0]?.chat_metadata?.miemie_room_id!==roomId||!isCurrent())return null;
+    if(!linked)await openRef(ref,isCurrent);
+    return {...roomResources(saved.map),hash,chatRef:ref,binding:ref.avatar+':'+ref.chatId};
+  }
+  async function leaveRoomChat(roomId){
+    const saved=await store.get('isolated:'+roomId);
+
+    const c=context();
+    if(saved?.previous && c?.chatMetadata?.miemie_room_id===roomId &&
+       c.characters.some(card=>card.avatar===saved.previous.avatar)){
+      await openRef(saved.previous,()=>context()?.chatMetadata?.miemie_room_id===roomId ||
+       context()?.characters[context().characterId]?.avatar===saved.previous.avatar);
     }
   }
-
-  async function editCard(avatar, existing, card) {
-    const data = card.data, extensions = data.extensions;
-    const depth = extensions.depth_prompt ?? {};
-    // TT requires the same multipart format as the native character editor.
-    const form = new host.FormData();
-    const fields = {
-      ...data,ch_name:data.name,avatar_url:avatar,chat:existing.chat,create_date:existing.create_date,
-      json_data:JSON.stringify(card),world:extensions.world,fav:String(existing.fav === true || existing.fav === 'true'),
-      depth_prompt_prompt:depth.prompt,depth_prompt_depth:depth.depth,depth_prompt_role:depth.role,
-      talkativeness:extensions.talkativeness,
-    };
-    for (const [name,value] of Object.entries(fields)) {
-      if (Array.isArray(value)) {
-        for (const item of value) form.append(name === 'alternate_greetings' ? name : name+'[]',item);
-      } else if (value != null && typeof value !== 'object') {
-        form.set(name,String(value));
-      }
+  async function importPersonalMap(map){
+    const id=map.roomId, c=context(),names=new Map();
+    // Reuse byte-identical books; a personal edit always gets its own name.
+    for(const book of map.books){
+      const digest=await resourceHash(book.data);
+      let name=book.name;
+      if(helper.getWorldbookNames().includes(name)&&await resourceHash(bookContent(await readBook(name)))!==digest)
+        name=book.name+' · '+digest.slice(0,8);
+      if(!helper.getWorldbookNames().includes(name)){
+        if(!await helper.createWorldbook(name,[]))throw Error('无法创建世界书 '+name);
+        await c.saveWorldInfo(name,book.data,true);
+      }else if(await resourceHash(bookContent(await readBook(name)))!==digest)throw Error('世界书名称冲突 '+name);
+      names.set(book.name,name);
     }
-    await request('/api/characters/edit',form);
-  }
-
-  async function installRoomMap(map, hash, isCurrent, linked) {
-    if (!helper?.createWorldbook || !helper?.getWorldbookNames || !helper?.rebindCharWorldbooks
-        || !helper?.rebindChatWorldbook) throw Error('地图同步需要酒馆助手 4.11.3');
-    const check = () => {
-      if (!isCurrent()) throw Error('已退出地图同步');
-    };
-    const prefix = 'MieMieLobby-' + map.roomId;
-    const avatar = prefix + '.png';
-    const localChat = linked?.chatRef?.avatar===avatar ? linked.chatRef.chatId : 'MieMie Lobby ' + map.roomId;
-    const cacheKey = 'guest:'+map.roomId;
-    const cached = await store.get(cacheKey);
-    const c = context();
+    const version=(await resourceHash(map)).slice(0,12);
+    const prefix='MieMie-'+id+'-'+version;
+    const avatar=prefix+'.png';
+    const card=structuredClone(map.card);
+    card.data.extensions={...card.data.extensions,world:names.get(map.links.primary)??'',miemie_personal_import:version};
     await c.getCharacters();
-    check();
-    const existing = context().characters.find(character => character.avatar === avatar);
-    const originalMarker = existing?.data?.extensions?.miemie_lobby_map;
-    if (existing && !/^[a-f0-9]{64}$/.test(originalMarker ?? '')) throw Error('本地已有同名联机卡，无法安全覆盖');
-
-    const bookNames = new Map();
-    for (const book of map.books) bookNames.set(book.name,await installBook(book,map.roomId,check));
-    const presetName = await installPreset(map.preset,map.roomId,check,cached);
-    const sharedCard=shareCard(map.card),card=structuredClone(sharedCard);
-    const localCard=existing?await readCard(avatar):null;
-    if(localCard&&cached?.localScriptData){
-      card.data.extensions=retainLocalScriptData(card.data.extensions??{},localCard.data.extensions);
+    const existing=context().characters.find(ch=>ch.avatar===avatar);
+    if(existing&&existing.data?.extensions?.miemie_personal_import!==version)throw Error('同名个人角色卡已经存在');
+    if(!existing){
+      const form=new host.FormData();
+      form.set('file_type','json');form.set('preserved_name',avatar);
+      form.set('avatar',new host.Blob([JSON.stringify(card)],{type:'application/json'}),prefix+'.json');
+      const result=await (await request('/api/characters/import',form)).json();
+      if(result.file_name!==prefix&&result.file_name!==avatar)throw Error('未能确认个人卡的存储名称');
+      await c.getCharacters();
     }
-    card.data.extensions = {...card.data.extensions,world:bookNames.get(map.links.primary) || '',miemie_lobby_map:hash};
-    const sourceCardHash = await resourceHash({card:sharedCard,world:card.data.extensions.world});
-    const sourceAvatarHash = await resourceHash(map.avatar);
-    const refreshCard = !existing || cached?.sourceCardHash!==sourceCardHash
-      || await resourceHash(shareCard(localCard))!==cached.cardHash;
-    const refreshAvatar = !existing || cached?.sourceAvatarHash!==sourceAvatarHash
-      || await resourceHash(await readAvatar(avatar))!==cached.avatarHash;
-    check();
-    if (!existing) {
-      const upload = new host.FormData();
-      upload.set('file_type','json');
-      upload.set('preserved_name',avatar);
-      upload.set('avatar',new host.Blob([JSON.stringify(card)],{type:'application/json'}),prefix + '.json');
-      const result = await (await request('/api/characters/import',upload)).json();
-      if (result.file_name !== prefix && result.file_name !== avatar) throw Error('酒馆未按联机编号导入角色卡');
-    } else if (refreshCard) await editCard(avatar,existing,card);
-    check();
-    if (refreshAvatar) {
-      const image = new host.FormData();
+    if(map.avatar&&!existing){
+      const image=new host.FormData();
       image.set('avatar_url',avatar);
       image.set('avatar',new host.Blob([fromBase64(map.avatar)],{type:'image/png'}),avatar);
       await request('/api/characters/edit-avatar',image);
     }
-
-    check();
-    await c.getCharacters();
-    const index = context().characters.findIndex(character => character.avatar === avatar);
-    if (index < 0) throw Error('找不到刚同步的角色卡');
-    if (String(context().characterId)!==String(index)) await c.selectCharacterById(index);
-    check();
-    if (context().getCurrentChatId() !== localChat) {
-      // TT opens only persisted chats. Keep the existing room chat and its history on refresh.
-      const chats = await (await request('/api/characters/chats',{avatar_url:avatar,simple:true})).json();
-      check();
-      if (!Object.values(chats ?? {}).some(chat=>chat?.file_id===localChat || chat?.file_name===localChat+'.jsonl')) {
-        const active = context();
-        if (active.characters[active.characterId]?.avatar !== avatar) throw Error('联机角色已切换，请重新同步地图');
-        const opening = active.chat[0];
-        const header = {user_name:'unused',character_name:'unused',chat_metadata:{integrity:crypto.randomUUID()}};
-        const messages = opening && !opening.is_user && !opening.is_system && !opening.extra?.miemie_lobby_result
-          ? [header,structuredClone(opening)] : [header];
-        await request('/api/chats/save',{avatar_url:avatar,file_name:localChat,ch_name:card.data.name,chat:messages});
-        check();
+    const additional=map.links.additional.map(n=>names.get(n));
+    if(additional.length){
+      const original=context();
+      const previous={avatar:original.characters[original.characterId]?.avatar,chatId:original.getCurrentChatId()};
+      try{
+        const deadline=Date.now()+5000;
+        while(context().characters[context().characterId]?.avatar!==avatar){
+          const current=context(),index=current.characters.findIndex(ch=>ch.avatar===avatar);
+          if(index<0||Date.now()>deadline)throw Error('酒馆暂时无法切换到个人卡，请重试导入');
+          if(current.characters[current.characterId]?.avatar!==previous.avatar)throw Error('已切换到其他角色，导入已暂停');
+          await current.selectCharacterById(index,{switchMenu:false});
+          if(context().characters[context().characterId]?.avatar!==avatar)await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        await helper.rebindCharWorldbooks('current',{primary:names.get(map.links.primary)??null,additional});
+      }finally{
+        if(previous.avatar&&context().characters[context().characterId]?.avatar===avatar)await openRef(previous,()=>true);
       }
-      await context().openCharacterChat(localChat);
     }
-    check();
-    if (context().getCurrentChatId() !== localChat ||
-        context().characters[context().characterId]?.avatar !== avatar) throw Error('无法打开联机角色的聊天');
-    const primary = bookNames.get(map.links.primary) || null;
-    const extra = [...new Set(map.links.additional.map(name => bookNames.get(name)))].filter(Boolean);
-    const chatBook = bookNames.get(map.links.chat) || null;
-    const localLinks = helper.getCharWorldbookNames('current');
-    if ((localLinks.primary||null)!==primary || JSON.stringify(localLinks.additional||[])!==JSON.stringify(extra))
-      await helper.rebindCharWorldbooks('current',{primary,additional:extra});
-    check();
-    if ((helper.getChatWorldbookName('current')||null)!==chatBook) await helper.rebindChatWorldbook('current',chatBook);
-    check();
-    const binding = {binding:String(context().characterId) + ':' + localChat,chatRef:{avatar,chatId:localChat},presetName,
-      presetRegexes:roomMapAssets(map).enablePresetRegexes===true};
-    if (presetName) openMapPreset(binding,true);
-    else releaseMapPreset();
-    await store.put(cacheKey,{
-      hash,sourceCardHash,sourceAvatarHash,localScriptData:true,cardHash:await resourceHash(shareCard(await readCard(avatar))),avatarHash:await resourceHash(await readAvatar(avatar)),
-      books:await Promise.all(map.books.map(async book => ({name:bookNames.get(book.name),hash:await resourceHash(book.data)}))),
-      presetName,presetHash:presetName?await resourceHash(sharePreset(helper.getPreset(presetName))):null,
-      links:{primary,additional:extra,chat:chatBook},binding,
-    });
-    check();
-    return binding;
-  }
-
-  async function verifyRoomMap(roomId, hash, isCurrent, linked) {
-    const saved = await store.get('guest:'+roomId);
-    if (saved?.hash!==hash) return null;
-    const c = context(), ref = linked?.chatRef ?? saved.binding.chatRef;
-    const avatar = ref.avatar;
-    try {
-      const card=await readCard(avatar);
-      if (await resourceHash(saved.localScriptData?shareCard(card):card)!==saved.cardHash ||
-          await resourceHash(await readAvatar(avatar))!==saved.avatarHash) return null;
-      for (const book of saved.books) {
-        if (await resourceHash(bookContent(await readBook(book.name)))!==book.hash) return null;
+    if(map.preset){
+      const name=map.preset.name+' · '+version;
+      if(!helper.getPresetNames().includes(name)&&!await helper.createPreset(name,map.preset.data))throw Error('无法创建个人预设');
+    }
+    const chatName='个人 · '+version;
+    const path={avatar_url:avatar,file_name:chatName};
+    const prior=await readListedChat(readJson,path);
+    if(!prior?.length){
+      const metadata={integrity:crypto.randomUUID(),world_info:names.get(map.links.chat)};
+      await request('/api/chats/save',{...path,ch_name:card.data.name,chat:[
+        {user_name:c.name1,character_name:card.data.name,chat_metadata:metadata},
+        {name:card.data.name,is_user:false,is_system:false,mes:map.opening??card.data.first_mes??'',send_date:new Date().toISOString()}]});
+    }
+    // Global entries remain independent copies. Do not silently execute imported scripts.
+    const globalNames=(map.links.global??[]).map(n=>names.get(n));
+    if(globalNames.length)await helper.rebindGlobalWorldbooks([...new Set([...helper.getGlobalWorldbookNames(),...globalNames])]);
+    const settings=c.extensionSettings;
+    if(map.globalRegexes?.length){
+      settings.regex??=[];
+      for(const rule of map.globalRegexes){
+        const marker=await resourceHash(rule);
+        if(!settings.regex.some(r=>r.miemie_personal_import===marker))
+          settings.regex.push({...rule,id:crypto.randomUUID(),disabled:true,miemie_personal_import:marker});
       }
-      if (saved.presetName && await resourceHash(sharePreset(helper.getPreset(saved.presetName)))!==saved.presetHash) return null;
-      if (!isCurrent()) return null;
-      const index = context().characters.findIndex(character=>character.avatar===avatar);
-      if (index<0) return null;
-      const links = helper.getCharWorldbookNames(avatar);
-      if ((links.primary||null)!==saved.links.primary ||
-          JSON.stringify(links.additional||[])!==JSON.stringify(saved.links.additional)) return null;
-      if (String(context().characterId)!==String(index)) await c.selectCharacterById(index);
-      if (!isCurrent()) return null;
-      if (context().getCurrentChatId()!==ref.chatId) await c.openCharacterChat(ref.chatId);
-      if (!isCurrent() || context().getCurrentChatId()!==ref.chatId ||
-          context().characters[context().characterId]?.avatar!==avatar ||
-          (helper.getChatWorldbookName('current')||null)!==saved.links.chat) return null;
-      const binding = {...saved.binding,binding:String(index)+':'+ref.chatId,chatRef:ref};
-      openMapPreset(binding);
-      return binding;
-    } catch {
-      return null;
+      c.saveSettingsDebounced();
     }
+    if(map.globalScripts?.length){
+      const tree=helper.getScriptTrees({type:'global'}),name='房间脚本 · '+version;
+      if(!tree.some(item=>item.name===name)){
+        const flatten=items=>items.flatMap(item=>item.scripts?flatten(item.scripts):[{...item,id:crypto.randomUUID(),enabled:false}]);
+        helper.replaceScriptTrees([...tree,{type:'folder',enabled:false,id:crypto.randomUUID(),name,scripts:flatten(map.globalScripts)}],{type:'global'});
+      }
+    }
+    return card.data.name;
   }
-
-  function roomAssetsEnabled(binding, assets) {
-    const avatar = binding.chatRef.avatar, preset = binding.presetName;
-    const settings = context()?.extensionSettings;
-    return (!assets.enableScripts || !!settings?.tavern_helper?.script?.enabled?.characters?.includes(avatar))
-      && (!assets.enableRegexes || !!settings?.character_allowed_regex?.includes(avatar))
-      && (!assets.enablePresetScripts || !!settings?.tavern_helper?.script?.enabled?.presets?.includes(preset))
-      && (!assets.enablePresetRegexes || !!settings?.preset_allowed_regex?.openai?.includes(preset));
+  async function deleteRoomChats(roomId,ref){
+    const refs=ownedRefs().filter(r=>r.roomId===roomId);
+    if(ref&&!refs.some(r=>r.avatar===ref.avatar&&r.chatId===ref.chatId))refs.push(ref);
+    for(const {avatar,chatId} of refs){
+      const c=context();
+      const path={avatar_url:avatar,file_name:chatId};
+      const chat=await readListedChat(readJson,path);
+      if(!chat.length||chat[0]?.chat_metadata?.miemie_room_id!==roomId)continue;
+      if(c.characters?.[c.characterId]?.avatar===avatar&&c.getCurrentChatId()===chatId)
+        throw Error('请先切离待删除的酒馆聊天');
+      await request('/api/chats/delete',{avatar_url:avatar,chatfile:chatId+'.jsonl'});
+    }
+    host.localStorage.setItem(refsKey,JSON.stringify(ownedRefs().filter(r=>r.roomId!==roomId)));
   }
-
-  return {mapStore:store,captureRoomMap,findLocalRoomMap,installRoomMap,verifyRoomMap,roomAssetsEnabled,redrawRoomRegexes,
-    refreshMapPreset,releaseMapPreset};
+  return {mapStore:store,rememberChat,syncGuestOpening,listFilter,importPersonalMap,deleteRoomChats,leaveRoomChat,createHostChat,captureRoomMap,installRoomMap,verifyRoomMap,localCards,
+    forgetRoom:leaveRoomChat,roomAssetsEnabled:()=>true};
 }

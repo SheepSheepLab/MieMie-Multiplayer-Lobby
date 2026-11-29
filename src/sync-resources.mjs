@@ -1,0 +1,34 @@
+// A resource keeps its source scope even if another scope uses the same name.
+export function resourceGroups(map){
+  if(!map)return [];
+  const groups=[];
+  function group(title,items){groups.push({title,items});}
+  const card=map.card.data, preset=map.preset?.data, books=new Map(map.books.map(b=>[b.name,b.data]));
+  const book=(kind,name)=>({kind,name,data:books.get(name)});
+  const regex=rules=>(rules??[]).map(r=>({kind:'正则',name:r.scriptName??r.script_name,data:r,active:r.disabled!==true&&r.enabled!==false}));
+  function scripts(tree,enabled=true){
+    return (tree??[]).flatMap(s=>{
+      const active=enabled&&s.enabled!==false;
+      return s.scripts?scripts(s.scripts,active):[{kind:'脚本',name:s.name,data:s,active}];
+    });
+  }
+  group('角色卡',[{kind:'角色卡',name:card.name,data:card},
+    ...(map.links.primary?[book('主世界书',map.links.primary)]:[]),
+    ...map.links.additional.map(n=>book('附加世界书',n)),...regex(card.extensions?.regex_scripts),
+    ...scripts(card.extensions?.tavern_helper?.scripts??card.extensions?.TavernHelper_scripts)]);
+  group('对话绑定',[...(map.links.chat?[book('聊天世界书',map.links.chat)]:[]),
+    ...(map.links.global??[]).map(n=>book('全局世界书',n))]);
+  group('预设',preset?[{kind:'预设',name:map.preset.name,data:preset},...regex(preset.extensions?.regex_scripts),...scripts(preset.extensions?.tavern_helper?.scripts)]:[]);
+  group('全局正则',regex(map.globalRegexes));
+  group('全局脚本',scripts(map.globalScripts));
+  return groups;
+}
+
+export function roomInventory(map,previous=[]){
+  return resourceGroups(map).map(({title,items})=>{
+    const key=i=>JSON.stringify([i.kind,i.data?.id??i.name]);
+    const current=new Set(items.map(key));
+    const old=previous.find(g=>g.title===title)?.items??[];
+    return {title,items:[...items,...old.filter(i=>!current.has(key(i))).map(i=>({...i,active:false}))]};
+  });
+}

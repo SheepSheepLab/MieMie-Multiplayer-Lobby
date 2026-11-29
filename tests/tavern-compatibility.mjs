@@ -69,7 +69,14 @@ async function checkTavern([origin, version, selectedEngine]) {
         if (!response.ok) throw Error('Could not create the fixture card');
         await st.getCharacters();
       }
-      await st.selectCharacterById(SillyTavern.getContext().characters.findIndex(card => card.name === cardName));
+      const deadline = Date.now() + 8000;
+      while (true) {
+        const active = SillyTavern.getContext();
+        if (active.characters[active.characterId]?.name === cardName && active.getCurrentChatId()) break;
+        if (Date.now() >= deadline) throw Error('Fixture character chat did not open');
+        await st.selectCharacterById(active.characters.findIndex(card => card.name === cardName));
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
       document.querySelector('#main_api').value = 'openai';
       document.querySelector('#main_api').dispatchEvent(new Event('change', {bubbles: true}));
       c.powerUserSettings.experimental_macro_engine = newEngine;
@@ -83,7 +90,7 @@ async function checkTavern([origin, version, selectedEngine]) {
       const model = {chat_completion_source: 'custom', custom_url: 'http://127.0.0.1:18795/v1',
         custom_model: 'fixture', stream_openai: false, openai_max_context: 32768, openai_max_tokens: 2000};
       await preset.savePreset(name, {...settings, ...model});
-      preset.selectPreset(preset.findPreset(name));
+      await preset.selectPreset(preset.findPreset(name));
       Object.assign(oai.oai_settings, model);
       st.setOnlineStatus('Valid');
       const book = 'Multiplayer Compatibility Lore';
@@ -97,6 +104,7 @@ async function checkTavern([origin, version, selectedEngine]) {
         entry('Guest hit', '{{user}}', 'GUEST_ACTION', 'WORLD_HIT={{user}}'),
         entry('Guest missing secondary', '<USER>', 'ABSENT_SECONDARY', 'WORLD_FALSE_POSITIVE'),
       ]);
+      await c.saveWorldInfo(book, await c.loadWorldInfo(book), true);
       await TavernHelper.rebindGlobalWorldbooks([book]);
       return c.substituteParamsExtended('{{user}}|<USER>|{{persona}}');
     }, newEngine);

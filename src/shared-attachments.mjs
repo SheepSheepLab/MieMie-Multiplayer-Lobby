@@ -48,11 +48,12 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
   let transfer, pumping = false, generation = 0;
   const makeBlob = (parts,type) => new Blob(parts,{type});
 
-  async function save(roomId,entry,blob) {
+  async function save(roomId,entry,blob,current=()=>true) {
     const key = cacheKey(roomId,entry.hash);
     if (!verified.has(key)) {
       // WebKit can reject a Blob created in the script iframe when writing to the host database.
       const bytes=await blob.arrayBuffer();
+      if(!current())return;
       if(store.saveAttachment)await store.saveAttachment(roomId,entry.hash,bytes,MAX_ROOM_ATTACHMENT_BYTES);
       else await store.put(key,bytes);
     }
@@ -203,7 +204,7 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
         const blob = makeBlob(parts,entry.type);
         if (await attachmentHash(blob)!==entry.hash) throw Error('附件完整性校验失败');
         if (transfer!==current || current.conn!==connection() || !descriptors(entry.hash).length) return;
-        await save(current.roomId,entry,blob);
+        await save(current.roomId,entry,blob,()=>transfer===current && current.conn===connection());
         if (transfer!==current || current.conn!==connection()) return;
         stop();
         acknowledge(current.conn,entry,blob);

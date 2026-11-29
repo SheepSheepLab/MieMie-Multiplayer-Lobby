@@ -95,3 +95,17 @@ async function shareIllustration(messageId, generateImage) {
 可选的 `source.subscribe(listener)` 返回取消订阅函数。回调接收当前房间的 `roomId`、`branchId`、`extensions` 和附件送达统计，退出房间后收到 `null`。扩展上报的是自己任务的状态。文件送达人数和文本版本的收件确认由大厅统计。
 
 至少测试普通单人聊天、房主与来宾各一个，以及来宾刷新后重连。检查状态列表、文件字节相同、路径相同、旧楼层任务结束后不会写入新分支。接入图片或音频的扩展可用同一个房间检查来宾只接收成品，模型的连接、密钥和请求配置由房主端扩展保留。
+
+
+## 房间剧情的显示脚本（1.1.0）
+
+需要改变成员看到的正文时，可以在随角色卡或预设分发的脚本首行声明 `// @miemie-room-display 1`。在房间绑定的酒馆原生聊天中，大厅对该成员可见的文本先应用房主启用的显示正则，再依次调用已登记的处理函数。
+
+```js
+// @miemie-room-display 1
+if (typeof registerRoomDisplay === 'function') {
+  registerRoomDisplay((text, { index, title }) => text.replace('[已就绪]', '◆ 已就绪'));
+}
+```
+
+`index` 从开场白的 0 开始，`title` 是原生消息的作者名。函数同步返回字符串，可使用基本的排版标签。此处只处理传入的文本，运行环境没有酒馆窗口、成员存档或网络访问权限。需要酒馆 API 的工具继续在房主酒馆处理，成员接收其发布的结果。同步任意脚本数据仍使用脚本同步 V2。

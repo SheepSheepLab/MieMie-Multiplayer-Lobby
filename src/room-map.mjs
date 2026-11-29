@@ -41,11 +41,15 @@ function sharedScripts(items) {
   }) : [];
 }
 
+export function activeRegexes(rules) {
+  return Array.isArray(rules) ? rules.filter(rule => isRecord(rule) && rule.disabled !== true && rule.enabled !== false) : [];
+}
+
 export function sharePreset(preset) {
   const extensions = preset.extensions ?? {};
   return {settings:preset.settings,prompts:preset.prompts,prompts_unused:preset.prompts_unused,
     extensions:{
-      regex_scripts:extensions.regex_scripts ?? [],
+      regex_scripts:activeRegexes(extensions.regex_scripts),
       ...(extensions.tavern_helper?.scripts ? {tavern_helper:{scripts:sharedScripts(extensions.tavern_helper.scripts)}} : {}),
     }};
 }
@@ -54,6 +58,7 @@ export function shareCard(card) {
   if (!card.data.extensions) return card;
   const extensions = {...card.data.extensions};
   delete extensions.TavernHelper_characterScriptVariables;
+  if (extensions.regex_scripts) extensions.regex_scripts = activeRegexes(extensions.regex_scripts);
   if (extensions.tavern_helper) {
     const {variables,scripts,...definition} = extensions.tavern_helper;
     extensions.tavern_helper = {...definition,...(scripts ? {scripts:sharedScripts(scripts)} : {})};
@@ -86,7 +91,7 @@ export function retainLocalScriptData(shared, local) {
 }
 
 export async function encodeRoomMap(map) {
-  const bytes = encoder.encode(stableJSON({...map,card:shareCard(map.card),
+  const bytes = encoder.encode(stableJSON({...map,...(map.globalScripts?{globalScripts:sharedScripts(map.globalScripts)}:{}),...(map.globalRegexes ? {globalRegexes:activeRegexes(map.globalRegexes)} : {}),card:shareCard(map.card),
     ...(map.preset ? {preset:{...map.preset,data:sharePreset(map.preset.data)}} : {})}));
   if (bytes.length > maxBytes) throw Error('地图包含的资源超过 16 MB，请缩小图片或移除过大的附件');
   const descriptor = {hash: await sha256(bytes), bytes: bytes.length};
@@ -108,14 +113,17 @@ export async function decodeRoomMap(descriptor, data) {
   if (bytes.length !== descriptor.bytes || await sha256(bytes) !== descriptor.hash) throw Error('地图校验失败，请重新同步');
   const map = JSON.parse(decoder.decode(bytes), (key, value) =>
     ['__proto__', 'constructor', 'prototype'].includes(key) ? undefined : value);
-  if (map?.schema !== 1 || !keyPattern.test(map.roomId) || !isRecord(map.card?.data)
+  if ((map?.globalRegexes !== undefined && !Array.isArray(map.globalRegexes)) || (map?.opening !== undefined && typeof map.opening !== 'string') || map?.schema !== 1 || !keyPattern.test(map.roomId) || !isRecord(map.card?.data)
       || typeof map.card.data.name !== 'string' || !map.card.data.name.trim()
       || map.card.data.name.length > 300 || typeof map.avatar !== 'string'
       || !Array.isArray(map.books) || map.books.length > 64
       || !map.books.every(book => typeof book?.name === 'string' && book.name.trim() && book.name.length<=200
         && !/[/\\\x00-\x1f]/.test(book.name) && isRecord(book.data?.entries))
       || !map.links || !Array.isArray(map.links.additional)) throw Error('同步的角色卡或世界书格式无效');
-  for (const name of [map.links.primary, map.links.chat, ...map.links.additional]) {
+  if(map.globalScripts!==undefined&&!Array.isArray(map.globalScripts)
+    ||map.links.global!==undefined&&!Array.isArray(map.links.global)
+    ||map.sharedHistory!==undefined&&(!Array.isArray(map.sharedHistory)||!map.sharedHistory.every(m=>typeof m?.mes==='string'&&typeof m.name==='string'&&typeof m.is_user==='boolean')))throw Error('房间资源格式无效');
+  for (const name of [map.links.primary, map.links.chat, ...map.links.additional,...(map.links.global??[])]) {
     if (name !== null && !map.books.some(book => book.name === name)) throw Error('地图缺少引用的世界书');
   }
   if (map.preset && (typeof map.preset.name !== 'string' || !map.preset.name.trim()
@@ -144,6 +152,7 @@ export function roomMapAssets(map) {
   const regexes = extensions?.regex_scripts;
   const regexCount = Array.isArray(regexes) ? regexes.length : 0;
   const enableRegexes = regexCount > 0 && regexes.some(regex => !regex?.disabled);
+  const globalRegexCount = activeRegexes(map.globalRegexes).length;
   const scopedScripts = scripts.length;
   const enableCharacterScripts = scopedScripts>0&&enableScripts;
   enableScripts = false;
@@ -154,7 +163,8 @@ export function roomMapAssets(map) {
   return {scripts,regexCount,enableScripts:enableCharacterScripts,enableRegexes,
     ...(map.preset?{preset:map.preset.name,presetRegexes,enablePresetScripts:enableScripts,
       enablePresetRegexes:presetRegexes>0&&presetRules.some(regex=>regex?.enabled!==false&&regex?.disabled!==true)}:{}),
-    requiresConsent: scripts.length > 0 || regexCount > 0 || presetRegexes > 0 || embeddedCode};
+    ...(globalRegexCount?{globalRegexCount}:{}),
+    requiresConsent: globalRegexCount > 0 || scripts.length > 0 || regexCount > 0 || presetRegexes > 0 || embeddedCode};
 }
 
 export function createRoomMapStore(indexedDB) {
@@ -182,6 +192,24 @@ export function createRoomMapStore(indexedDB) {
     get: key => access('readonly', store => store.get(key)),
     put: (key, value) => access('readwrite', store => store.put(value, key)),
     remove: key => access('readwrite', store => store.delete(key)),
+    forgetGuestRoom(roomId) {
+      return access('readwrite', store => {
+        const prefix='room-asset:'+roomId+':';
+        store.delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+        store.delete('isolated:'+roomId);
+        store.delete('guest-branch:'+roomId);
+        for(const prefix of ['attachment:script-v2:'+roomId+':','attachment:'+roomId+':','host:'+roomId+':']){
+          store.delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+        }
+        store.delete('host:'+roomId);
+        const indexKey='attachment-index:'+roomId, index=store.get(indexKey);
+        index.onsuccess=()=>{
+          for(const hash of Object.keys(index.result??{}))store.delete('attachment:'+roomId+':'+hash);
+          store.delete(indexKey);
+        };
+        return index;
+      });
+    },
     async saveAttachment(roomId,hash,bytes,maxBytes) {
       const db=await database();
       return new Promise((resolve,reject)=>{
