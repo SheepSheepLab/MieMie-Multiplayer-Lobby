@@ -104,3 +104,44 @@ test('switching away during generation cancels and ignores a late reply; the ori
  assert.equal(c.view.results.length,1);
  c.close();
 });
+
+test('the last locked action triggers one host request after the chat and resources are ready',async()=>{
+ const room=Room.create({name:'房主'},'host','自动生成测试');
+ const guest=room.join({name:'成员'},'guest-token');
+ const host=room.state.players[0].id;
+ room.ready(guest,true);
+ room.start('0:bound',[]);
+ let linked=false,synced=false,calls=0;
+ const entered=deferred(),reply=deferred(),committed=deferred();
+ const c=new Controller(storage(),{
+  matchesChat:()=>linked,
+  cancel(){},
+  async generate(){calls++;entered.resolve();return reply.promise;},
+ },()=>{if(c.view?.round===2)committed.resolve();});
+ Object.assign(c,{mode:'host',connected:true,closed:false,room,myId:host,hostChatPaused:true,mapsReady:()=>synced});
+ try{
+  c.broadcast();
+  c.send('action',{content:'房主行动'});
+  await Promise.resolve();
+  assert.equal(calls,0);
+  room.action(guest,{id:'last',round:1,content:'成员行动'});
+  c.broadcast();
+  await Promise.resolve();
+  assert.equal(room.state.phase,'ready');
+  assert.equal(calls,0);
+  linked=true;
+  c.refreshHostChat();
+  await Promise.resolve();
+  assert.equal(calls,0);
+  synced=true;
+  c.broadcast();c.broadcast();
+  await entered.promise;
+  room.action(guest,{id:'last',round:1,content:'成员行动'});
+  c.broadcast();
+  assert.equal(calls,1);
+  reply.resolve('剧情。<user0><status>A</status></user0><user1><status>B</status></user1>');
+  await committed.promise;
+  assert.equal(room.state.results.length,1);
+  assert.equal(calls,1);
+ }finally{c.close();}
+});

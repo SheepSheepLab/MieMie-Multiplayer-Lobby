@@ -12,6 +12,10 @@ import {createChatWindow} from './tool-window';
 import {createActivityTracker,turnState} from './activity.mjs';
 import {createViews,paint,paintRound,escape,button,mapProgressLabel,actionPreview,startSeconds} from './views';
 import styles from './ui.css';
+import syncCenterStyles from './sync-center.css';
+import {syncCenterArtworkStyle} from './sync-center';
+import {personalImportPlan} from './personal-import.mjs';
+import {createSyncResourceDetail} from './sync-resource-detail';
 import {createOpeningCeremony} from './opening-ceremony';
 import {createOpeningMaterial} from './opening-material';
 import {createChatComposerLock} from './chat-composer-lock';
@@ -22,7 +26,7 @@ import {createDialogMotion} from './presentation/dialog-motion';
 import {createGameRoom} from './games/game-room';
 import gameStyles from './games/game-room.css';
 import gameSurfaces from './games/game-surfaces.css';
-import type {RoomPage} from './views';
+import type {RoomArchive,RoomPage} from './views';
 import ICON from '../assets/multiplayer-lobby-icon.png';
 const host=window.parent?.SillyTavern?window.parent:window;
 const key='__miemieMultiplayerLobbyV1';
@@ -56,8 +60,9 @@ function boot(){
    if(refreshLinkedChat()||controller&&!controller.view&&entryTab==='create'&&hostChatAvailable!==canHost())render();
   },refreshPersonas);
  frame.querySelector('[data-act="settings"]')!.append(createIcon(doc,'settings'));
- const css=doc.createElement('style');css.textContent=styles+'\n'+gameStyles+'\n'+gameSurfaces;doc.head.append(css);doc.body.append(panel);
- const roomOverlay=createRoomOverlay(host,panel,frame);
+ const css=doc.createElement('style');css.textContent=styles+'\n'+syncCenterStyles+'\n'+syncCenterArtworkStyle+'\n'+gameStyles+'\n'+gameSurfaces;doc.head.append(css);doc.body.append(panel);
+ const roomOverlay=createRoomOverlay(panel,frame);
+ const archiveOverlay=createRoomOverlay(roomOverlay.container,roomOverlay.sheet,'mm-sync-sheet mm-sync-archive mm-room-sheet-inset','mm-sync-library-title');
  const ceremony=createOpeningCeremony(host,ICON);let previousPhase='',previousRoom='',openingRoom='';
  const actionPanel=doc.createElement('section');
  actionPanel.className='mm-lobby mm-inline-action';
@@ -70,6 +75,7 @@ function boot(){
  const composerLock=createChatComposerLock(doc,actionPanel);
  let actionMounted=false,openingFolded=false,expandedVote:string|undefined;
  const confirmation=createLobbyConfirmation(doc);
+ const resourceDetail=createSyncResourceDetail(escape);
  const gameRoom=createGameRoom(host,{
   send:(action,fields)=>controller.submitGame(action,fields),
   confirm:(question,control)=>confirmation.ask(question,control),
@@ -80,9 +86,9 @@ function boot(){
  actionPanelSize.observe(actionPanel);
  let mapProgressFrame=0,countdownTick:number|undefined;
  let openAttachment:{resultId:string,hash:string,path:string,branchId:string|null} | null=null;
- const appearance=createLauncherAppearance(host),settings=createLauncherSettings(panel,frame,appearance),tracker=createActivityTracker();
- let disposed=false,composing=false,entryTab='join',busy=0,notice='',controller:any,roomId:string|null=null,chatWindow:ReturnType<typeof createChatWindow>|null=null;
- let chatNotice='',chatComposing=false;
+ const appearance=createLauncherAppearance(host),settings=createLauncherSettings(panel,frame,appearance,syncChatToolVisibility),tracker=createActivityTracker();
+ let disposed=false,composing=false,entryTab='join',busy=0,lobbyNotice='',controller:any,roomId:string|null=null,chatWindow:ReturnType<typeof createChatWindow>|null=null;
+ let actionNotice='',chatNotice='',chatComposing=false;
  const drafts={...adapter.profile(),title:'今晚一起冒险',invite:'',chat:'',action:'',network:'',password:'',joinMode:'short',intro:'',resumePassword:'',historyMode:'opening'};
  const personaDraft={personas:adapter.personas(),personaId:''};
  Object.assign(drafts,personaDraft);
@@ -130,8 +136,16 @@ function boot(){
  const floorEvents=adapter.onFloorChange(messageId=>{
   controller.scheduleNativeSync(messageId);
   refreshAttachmentRails();
+ },()=>{
+  const room=controller.room;
+  if(controller.mode!=='host'||!room||!adapter.matchesChat(room.state))return;
+  void (async()=>{
+   await controller.mapTask;
+   if(!disposed&&controller.room===room&&adapter.matchesChat(room.state))await controller.refreshRoomMap();
+  })().catch(fail);
  });
  let roomPage: RoomPage|null=null;
+ let archive: RoomArchive|null=null;
  const stopLayer=observeWindowLayer(host,panel);
  const presentation=startLobbyPresentation({
   host,panel,icon:ICON,appearance,
@@ -145,6 +159,9 @@ function boot(){
   onError:fail,
  });
  function dismissLayer(){
+  if(confirmation.cancel())return true;
+  if(resourceDetail.isOpen()){void resourceDetail.close();return true;}
+  if(archive){void closeArchive();return true;}
   const picker=frame.querySelector<HTMLDetailsElement>('.mm-persona-picker[open]');
   if(settings.close())return true;
   if(picker?.contains(doc.activeElement)){
@@ -154,8 +171,11 @@ function boot(){
   void closeRoomPage();
   return true;
  }
+ function resetRoomPages(){
+  resourceDetail.reset();archive=null;archiveOverlay.reset();roomPage=null;roomOverlay.reset();
+ }
  function resetLayers(){
-  settings.reset();ceremony.close(false);confirmation.cancel();attachmentPreview.close();roomPage=null;roomOverlay.reset();composing=false;
+  settings.reset();ceremony.close(false);confirmation.cancel();attachmentPreview.close();resetRoomPages();composing=false;
  }
  function refreshGames(){
   const turn=turnState(controller.view,controller.myId,controller.connected,controller.mode==='host');
@@ -185,7 +205,13 @@ function boot(){
   (input??summary)?.focus({preventScroll:true});
  }
  function foreground(raise=false){if(presentation.canUseTools())chatWindow?.foreground(raise);}
- function fail(error:any){if(disposed)return;notice=error?.message||String(error);render();}
+ function syncChatToolVisibility(){
+  const canUseTools=presentation.canUseTools()&&!roomPage&&!settings.isOpen();
+  if(!canUseTools)chatComposing=false;
+  chatWindow?.suspend(!canUseTools);
+ }
+ function fail(error:any){if(disposed)return;lobbyNotice=error?.message||String(error);render();}
+ function failAction(error:any){if(disposed)return;actionNotice=error?.message||String(error);render();}
  function failChat(error:any){if(disposed)return;chatNotice=error?.message||String(error);renderTeamChat();}
  function refreshLinkedChat(){
   const binding=controller?.chatBinding();
@@ -198,7 +224,10 @@ function boot(){
   if(inLinkedChat&&binding.chatRef)adapter.rememberChat(controller.view.id,binding.chatRef);
   const filter=adapter.listFilter();
   if(historyStyle.textContent!==filter)historyStyle.textContent=filter;
-  const mounted=composerLock.sync(inLinkedChat,controller?.mode==='host');
+  const mounted=composerLock.sync(inLinkedChat,controller?.mode==='host',()=>{
+   if(controller.view?.phase==='generating'||controller.view?.operation)return null;
+   return adapter.nativeOpeningState(binding);
+  });
   const changed=mounted!==actionMounted;
   if(changed&&!mounted)composing=false;
   actionMounted=mounted;
@@ -244,7 +273,7 @@ function boot(){
      control.type='button';
      control.textContent=(ready[index]==='failed'?'重试 · ':'')+entry.path.split('/').at(-1);
      control.disabled=ready[index]==='pending';
-     control.addEventListener('click',()=>void showAttachment(id,index).catch(fail));
+     control.addEventListener('click',()=>void showAttachment(id,index).catch(failAction));
      return control;
     }));
    }
@@ -257,8 +286,12 @@ function boot(){
  function showRoomPage(page:RoomPage,trigger:HTMLElement){
   if(roomPage)return;
   const anchor=trigger.getBoundingClientRect();
-  roomPage=page;notice='';render();
-  roomOverlay.open(anchor,trigger.dataset.act!);
+  if(page.kind==='scripts')views.syncCenter.reset();
+  roomOverlay.container.classList.toggle('mm-sync-sheet',page.kind==='scripts');
+  roomOverlay.container.classList.toggle('mm-room-sheet-inset',page.kind==='scripts'||page.kind==='library');
+  roomOverlay.container.classList.toggle('mm-room-library',page.kind==='library');
+  roomPage=page;lobbyNotice='';render();
+  roomOverlay.open(trigger,anchor);
  }
  async function closeRoomPage(){
   const page=roomPage;
@@ -269,15 +302,17 @@ function boot(){
    [...roomOverlay.sheet.querySelectorAll<HTMLElement>('[data-act]')].find(node=>node.dataset.act===action)?.focus({preventScroll:true});
    return;
   }
-  if(await roomOverlay.close()&&roomPage===page){roomPage=null;notice='';}
+  if(await roomOverlay.close()&&roomPage===page){
+   roomPage=null;lobbyNotice='';
+   render();
+  }
  }
- roomOverlay.scrim.addEventListener('click',()=>void closeRoomPage());
- content.addEventListener('change',async event=>{
-  const target=event.target as HTMLSelectElement;
-  if(!target.matches('[data-host-opening]')||controller.mode!=='host'||controller.view.phase==='generating')return;
-  try{await adapter.selectOpening(controller.room.state,Number(target.value));await controller.refreshRoomMap();render();}
-  catch(error){fail(error);}
- });
+ async function closeArchive(){
+  const current=archive;
+  if(await archiveOverlay.close()&&archive===current)archive=null;
+ }
+ roomOverlay.scrim.addEventListener('click',()=>dismissLayer());
+ archiveOverlay.scrim.addEventListener('click',()=>dismissLayer());
  function bindInput(node:HTMLElement,onClick:(event:Event)=>void=handleClick,
   onComposition=(active:boolean)=>{composing=active;if(!active)render();}){
   node.addEventListener('input',e=>{
@@ -379,6 +414,7 @@ function boot(){
   refreshLinkedChat();
   if(!v)syncPersonas();
   const started = v?.id === previousRoom && previousPhase === 'lobby' && v.phase === 'host-action';
+  if(previousPhase!==v?.phase)actionNotice='';
   if(previousRoom&&(previousRoom!==v?.id||v?.phase==='ended')){
    clearOpening();
    ceremony.close(false);
@@ -395,24 +431,22 @@ function boot(){
    attachmentPreview.close();
    const lobbyScroll=content.querySelector('[data-scroll="lobby"]');
    if(lobbyScroll)lobbyScroll.scrollTop=0;
-   roomId=v?.id||null;roomPage=null;roomOverlay.reset();composing=false;drafts.action='';drafts.chat='';
-   chatNotice='';chatComposing=false;
+   roomId=v?.id||null;resetRoomPages();composing=false;drafts.action='';drafts.chat='';
+   actionNotice='';chatNotice='';chatComposing=false;
    expandedVote=undefined;actionPanel.replaceChildren();
    actionPanel.removeAttribute('data-action-charged');
    actionPanel.removeAttribute('data-action-draining');
    chatWindow?.dispose();chatWindow=null;tracker.update(null,controller.myId);
    gameRoom.reset();
   }
-  const canUseTools=presentation.canUseTools();
   refreshGames();
   if(v&&presentation.isActive()&&!chatWindow){
    chatWindow=createChatWindow(host,appearance,()=>renderTeamChat(),failChat);
    bindInput(chatWindow.panel,submitChat,active=>{chatComposing=active;if(!active)renderTeamChat();});
   }
-  if(!canUseTools)chatComposing=false;
-  chatWindow?.suspend(!canUseTools);
+  syncChatToolVisibility();
   if(started){
-   roomPage=null;roomOverlay.reset();
+   resetRoomPages();
    void Promise.resolve(panel.hidden?undefined:presentation.close()).then(()=>{
     if(!disposed&&openingRoom===v.id&&controller.view?.id===v.id&&controller.view.phase!=='ended'&&presentation.isActive()){
      if(actionMounted)openingMaterial.prepare();
@@ -443,7 +477,9 @@ function boot(){
     const action=focused?.dataset.act;
     const summary=focused?.matches('summary')?focused.parentElement?.dataset.detail:undefined;
     const diagnosticButton=controller.mode==='host'&&controller.diagnostics.length?button('copy-diagnostic','复制失败诊断',false,'mm-text-button'):'';
-    const updated=paintRound(actionPanel,views.action(controller,!!busy,turn,alerts.storyUnread)+message(notice||controller.error||v.error)+diagnosticButton,'[data-action-history]');
+    const roundMessage=v.phase==='lobby'||v.phase==='ended'?'':actionNotice||controller.actionError||v.error;
+    const feedback=roundMessage?`<div class="mm-action-feedback">${message(roundMessage)}${v.error?diagnosticButton:''}</div>`:'';
+    const updated=paintRound(actionPanel,views.action(controller,!!busy,turn,alerts.storyUnread,feedback,v.error?'':diagnosticButton),'[data-action-history]');
     if(updated)syncActionToolGap();
     if(!openingFolded&&v.vote?.id&&v.vote.id!==expandedVote)actionPanel.querySelector<HTMLDetailsElement>('.mm-inline-round')!.open=true;
     expandedVote=v.vote?.id;
@@ -462,16 +498,23 @@ function boot(){
   syncOpeningRound();
   openingMaterial.sync();
   if(composing)return;
-  const body=`<div class="mm-scroll" data-scroll="lobby">${v?views.lobby(controller,!!busy):views.entry(controller,!!busy,entryTab,hostChatAvailable)}</div>${roomPage?'':message(notice||controller.error)}`;
-  paint(content,`${body}<footer><span>${v?'联机已建立 · 收起大厅不离开房间':'为下一场故事，集结你的队伍'}<small>SheepSheep</small></span>${button('close','返回')}</footer>`);
-  if(v&&roomPage&&!roomOverlay.isClosing()){
-   const active=roomOverlay.sheet.contains(doc.activeElement)?doc.activeElement as HTMLElement:null;
-   paint(roomOverlay.sheet,views.roomSettings(controller,roomPage,!!busy,notice||controller.error));
-   if(active){
-    const next=[...roomOverlay.sheet.querySelectorAll<HTMLElement>('[data-act]')].find(item=>item.dataset.act===active.dataset.act);
-    (next??roomOverlay.sheet.querySelector<HTMLElement>('#mm-room-page-title'))?.focus({preventScroll:true});
+  const body=`<div class="mm-scroll" data-scroll="lobby">${v?views.lobby(controller,!!busy):views.entry(controller,!!busy,entryTab,hostChatAvailable)}</div>${roomPage?'':message(lobbyNotice||controller.error)}`;
+  const footer=`<footer><span>${v?'联机已建立 · 收起大厅不离开房间':'为下一场故事，集结你的队伍'}<small>SheepSheep</small></span>${button('close','返回')}</footer>`;
+  function paintView(surface:HTMLElement,markup:string,fallback?:()=>void){
+   const active=surface.contains(doc.activeElement)?doc.activeElement as HTMLElement:null;
+   paintRound(surface,markup);
+   if(active&&!active.isConnected){
+    const action=active.dataset.act;
+    const next=action&&[...surface.querySelectorAll<HTMLElement>('[data-act]')].find(item=>item.dataset.act===action);
+    if(next&&next.matches(':enabled'))next.focus({preventScroll:true});
+    else fallback?.();
    }
   }
+  paintView(content,body+footer);
+  if(roomPage&&!roomOverlay.isClosing()){
+   paintView(roomOverlay.sheet,views.roomSettings(controller,roomPage,!!busy,lobbyNotice||controller.error),roomOverlay.focusTitle);
+  }
+  if(archive&&!archiveOverlay.isClosing())paintView(archiveOverlay.sheet,views.archive(archive),archiveOverlay.focusTitle);
   if((!v?.startAt||!controller.connected)&&countdownTick!==undefined){host.clearInterval(countdownTick);countdownTick=undefined;}
   if(v?.startAt&&controller.connected&&countdownTick===undefined){
    countdownTick=host.setInterval(()=>{
@@ -485,6 +528,7 @@ function boot(){
   const control=(e.target as Element).closest<HTMLElement>('[data-act]');
   const action=control?.dataset.act;if(!action||disposed||!presentation.isActive())return;
   const room=controller.view?.id;
+  const fromAction=actionPanel.contains(control);
   const ask=async (title:string,description:string,confirm:string,danger=false)=>
    await confirmation.ask({title,description,confirm,danger},control)
    &&!disposed&&room===controller.view?.id;
@@ -500,15 +544,43 @@ function boot(){
   if(action==='entry:join'||action==='entry:create'){
    const next=action.slice(6);
    if(next===entryTab)return;
-   entryTab=next;notice='';render();
+   entryTab=next;lobbyNotice='';render();
    const form=frame.querySelector<HTMLElement>('.mm-entry-form');
    if(form)createDialogMotion(form,true).enter();
    frame.querySelector<HTMLElement>(`[data-act="${action}"]`)?.focus({preventScroll:true});
    return;
   }
-  if(roomOverlay.isClosing())return;
+  if(roomOverlay.isClosing()||archiveOverlay.isClosing())return;
+  const syncPage=archive?archiveOverlay:roomPage?.kind==='scripts'?roomOverlay:null;
+  if(action.startsWith('sync-resource:')&&syncPage){
+   const groups=archive?.groups??controller.inventory??[];
+   const bundle=views.syncCenter.resource(action.slice('sync-resource:'.length),groups);
+   const id=archive?.id??controller.view?.id;
+   const row=controller.library.list().find(row=>row.id===id);
+   if(!bundle||!row)return;
+   resourceDetail.show(bundle,control,syncPage,async()=>{
+    const map=bundle.bound?await controller.storedMap(row):null;
+    if(bundle.bound&&!map)throw Error('本机尚未存有此组合的完整资源');
+    await adapter.importPersonalMap(personalImportPlan(id,bundle,map));
+   });
+   return;
+  }
+  if(/^sync-(section|group|page):/.test(action)&&syncPage){
+   views.syncCenter.navigate(action);
+   const area=syncPage.sheet;
+   render();
+   if(action.startsWith('sync-section:'))area.querySelector<HTMLElement>('.mm-sync-content')!.scrollTop=0;
+   const next=[...area.querySelectorAll<HTMLElement>('[data-act]')].find(node=>node.dataset.act===action);
+   (next?.matches(':enabled')?next:area.querySelector<HTMLElement>('.mm-sync-item'))?.focus({preventScroll:true});
+   if(!host.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    const target=area.querySelector(action.startsWith('sync-section:')?'.mm-sync-content':'.mm-sync-inventory');
+    target?.animate?.([{opacity:.4,transform:'translateY(5px)'},{opacity:1,transform:'none'}],{duration:180,easing:'ease-out'});
+   }
+   return;
+  }
   if(action==='script-sync-refresh'){controller.scriptSync.refresh();return;}
   if(action==='room-page-close'){await closeRoomPage();return;}
+  if(action==='open:library'&&!room){showRoomPage({kind:'library'},control);return;}
   if(action==='open:visibility'||action==='open:scripts'||action==='open:intro'){
    if(!room)return;
    showRoomPage(action==='open:visibility'?{kind:'visibility',selected:controller.view.actionVisibility}:{kind:action==='open:intro'?'intro':'scripts'},control);
@@ -554,26 +626,36 @@ function boot(){
    input.dispatchEvent(new host.Event('input',{bubbles:true}));
    return;
   }
-  const operation=['host','join','restore','resume-guest','start','generate','leave','return-chat'].includes(action)||/^(resume-room|delete-room|import-map):/.test(action);if(operation&&busy)return;
+  const operation=['host','join','restore','resume-guest','start','generate','leave','suspend-host','return-chat'].includes(action)||/^(resume-room|delete-room):/.test(action);if(operation&&busy)return;
   const restorePicker = action.startsWith('select-persona:');
   const restoreControl = ['mode:public','mode:hidden','mode:mixed','persona','return-chat','join-mode:short','join-mode:long'].includes(action);
-  if(operation)busy++;notice='';
+  if(operation)busy++;
+  if(fromAction)actionNotice='';
+  else lobbyNotice='';
   try{
    if(action==='library-next'||action==='library-prev'){
     controller.libraryPage=(controller.libraryPage??0)+(action==='library-next'?1:-1);render();return;
    }
-   if(action==='library-back'){controller.browsing=null;controller.resourceDetail=null;render();return;}
-   if(action.startsWith('resource-detail:')){
-    const [,gi,ix]=action.split(':');
-    const item=(controller.browsing?.groups??controller.inventory)?.[Number(gi)]?.items[Number(ix)];
-    controller.resourceDetail=item===controller.resourceDetail?null:item;render();return;
+   if(action==='library-back'){
+    await closeArchive();
+    return;
    }
-   if(/^(browse-room|resume-room|delete-room|import-map):/.test(action)){
+   if(/^(browse-room|resume-room|delete-room):/.test(action)){
     const [kind,id]=action.split(':');
     const row=controller.library.list().find(row=>row.id===id);
     if(!row)throw Error('找不到本地房间');
     if(kind==='browse-room'){
-      controller.browsing={...row,groups:await controller.readInventory(id)??[]};
+      if(archive||roomPage?.kind!=='library')return;
+      const anchor=control.getBoundingClientRect();
+      views.syncCenter.reset();
+      const current=archive={id,title:row.title,loading:true,groups:[]} as RoomArchive;
+      render();
+      archiveOverlay.open(control,anchor);
+      try{current.groups=await controller.readInventory(id)??[];}
+      catch(error){current.error=error instanceof Error?error.message:'无法读取房间资源。';}
+      current.loading=false;
+      if(archive===current)render();
+      return;
     }else if(kind==='resume-room'){
       await controller.resumeRoom(row,drafts.resumePassword);drafts.resumePassword='';
     }else if(kind==='delete-room'){
@@ -581,15 +663,11 @@ function boot(){
         render();
         await controller.deleteLocalRoom(row);
       }
-    }else if(await ask('导入我的酒馆','复制角色卡、绑定世界书、预设及全局资源。全局世界书将加入当前绑定，导入的全局正则与脚本初始停用。','导入')){
-      const map=await controller.storedMap(row);
-      if(!map)throw Error('本机还没有下载房间资源');
-      notice='已导入个人酒馆：'+await adapter.importPersonalMap(map);
     }
     render();return;
    }
    if(action==='suspend-host'){
-    await controller.suspendHost();
+    if(!await controller.suspendHost())lobbyNotice='房间已保存并退出。请从酒馆对话列表打开你的单人聊天。';
     return;
    }
    if(action==='room-persona'){
@@ -623,7 +701,7 @@ function boot(){
    }
    else if(action==='map-check'){
     if(!await controller.checkRoomAssets()&&controller.mapSync?.state!=='asset-error')
-     notice='请打开联机对话并启用随包脚本和正则后再准备。';
+     lobbyNotice='请打开联机对话并启用随包脚本和正则后再准备。';
    }
    else if(action==='map-retry')controller.prepareRoomMap();
    else if(action==='transcript-retry'){controller.transcriptError='';refreshLinkedChat();}
@@ -651,10 +729,10 @@ function boot(){
    }
    else if(action==='copy-diagnostic'&&controller.mode==='host'){
     const report=JSON.stringify({联机大厅:PRODUCT.version,最近失败:controller.diagnostics},null,2);
-    try{await host.navigator.clipboard.writeText(report);notice='诊断已复制，可以发给开发者';}
+    try{await host.navigator.clipboard.writeText(report);actionNotice='诊断已复制，可以发给开发者';}
     catch{host.prompt('请复制以下诊断发给开发者',report);}
    }
-   else if(action==='copy'||action==='copy-full'){await host.navigator.clipboard.writeText(action==='copy-full'?controller.invite:controller.roomCode||controller.invite);notice=action==='copy-full'?'完整邀请已复制（不含密码）':'房间邀请已复制';}
+   else if(action==='copy'||action==='copy-full'){await host.navigator.clipboard.writeText(action==='copy-full'?controller.invite:controller.roomCode||controller.invite);lobbyNotice=action==='copy-full'?'完整邀请已复制（不含密码）':'房间邀请已复制';}
    else if(action.startsWith('lock:')){const seat=Number(action.split(':')[1]);controller.lock(seat,!controller.view.lockedSeats?.[seat]);}
    else if(action.startsWith('move:'))controller.send('move',{seat:Number(action.slice(5))});
    else if(action.startsWith('kick:')){
@@ -689,9 +767,6 @@ function boot(){
     const [,result,index]=action.split(':');
     await showAttachment(result,Number(index));
    }
-   else if(action==='end'){
-    if(await ask('结束联机','所有玩家将离开房间，队伍聊天室记录也会清空。','结束联机',true))await controller.end();
-   }
    else if(action==='leave'){
     if(await ask('离开房间','联机记录和房间资源将保留。主机在线时，可从「我的房间」返回。','离开房间',true))await controller.leave();
    }
@@ -705,17 +780,17 @@ function boot(){
     if(await ask('写入酒馆聊天','将这一轮的剧情和你的状态栏写入当前打开的酒馆聊天。','写入')){
      controller.refreshHostChat();
      if(controller.hostChatPaused)throw Error('请返回联机房间绑定的酒馆聊天');
-     await adapter.append(r);notice='已写入当前聊天';
+     await adapter.append(r);actionNotice='已写入当前聊天';
     }
    }
-  }catch(error){fail(error);}finally{
+  }catch(error){(fromAction?failAction:fail)(error);}finally{
    if(operation)busy--;
    render();
    if (restorePicker) frame.querySelector<HTMLElement>('.mm-persona-picker > summary')?.focus({preventScroll:true});
    else if (restoreControl) frame.querySelector<HTMLElement>(`[data-act="${action}"]`)?.focus({preventScroll:true});
   }
  }
-bindInput(frame);bindInput(roomOverlay.sheet);bindInput(actionPanel);
+bindInput(frame);bindInput(roomOverlay.sheet);bindInput(archiveOverlay.sheet);bindInput(actionPanel);
 roomOverlay.sheet.addEventListener('change',event=>{
  const target=event.target as HTMLSelectElement;
  if(!target.dataset.scriptSyncChannel)return;
@@ -780,7 +855,7 @@ roomOverlay.sheet.addEventListener('change',event=>{
    doc.removeEventListener('visibilitychange',reflectVisibility);
    if(mapProgressFrame)host.cancelAnimationFrame(mapProgressFrame);
    if(countdownTick!==undefined)host.clearInterval(countdownTick);
-   historyStyle.remove();floorDisplay.close();gameRoom.dispose();confirmation.dispose();
+   historyStyle.remove();floorDisplay.close();gameRoom.dispose();confirmation.dispose();resetRoomPages();
    attachmentPreview.dispose();floorEvents.disconnect();controller.extensions.dispose();controller.scriptSync.dispose();
    actionPanelSize.disconnect();
    controller.close();
@@ -791,9 +866,9 @@ roomOverlay.sheet.addEventListener('change',event=>{
   },
  };
  const presenceTimer=host.setInterval(()=>{
-  if(disposed||panel.hidden||doc.hidden||controller.view||controller.browsing||busy)return;
+  if(disposed||panel.hidden||doc.hidden||controller.view||roomPage?.kind!=='library'||archive||busy)return;
   const rows=controller.library.list();
-  for(const el of content.querySelectorAll<HTMLElement>('[data-room-row]')){
+  for(const el of roomOverlay.sheet.querySelectorAll<HTMLElement>('[data-room-row]')){
     const row=rows.find(row=>row.id===el.dataset.roomRow);
     const last=row&&controller.presence.get(row.id);
     if(row?.role==='guest'&&!row.ended&&!last?.pending&&Date.now()-(last?.at??0)>10000)void controller.probeRoom(row);

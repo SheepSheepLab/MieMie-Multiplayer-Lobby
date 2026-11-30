@@ -10,9 +10,13 @@ MieMie Reserved Assets Policy · Version 2.0 · Effective: 2026-09-24
 | --- | --- | --- |
 | [assets/multiplayer-lobby-icon.png](assets/multiplayer-lobby-icon.png) | SheepSheep 于 2026-11-14 提供并指定用于「咩咩联机大厅 / MieMie Multiplayer Lobby」的正式 Product Icon；用于独立大厅入口、标题和设置预览（Hub 尚未适配），构建后内嵌于交付脚本。 | Reserved Asset / Reserved Brand Asset；不采用 GPL，适用本素材说明。 |
 
-原始图片为 1254×1254 RGBA PNG，SHA-256 为 `4ad4560d6b4092733578bf64543c50d8205e1c0ebf7b624e4bc56d5384a72e78`。文件按原始字节纳入，未裁剪、重绘、改色、缩放或压缩；本次政策更新不修改图片文件。自 0.5.0 起，Hub 蜂窝入口也使用同一图标。本记录据实保留 SheepSheep 提供与指定的来源，不虚构未提供的人类画师、第三方版权人或创作者署名，也不将 Hub 图片的生成来源推定为本图片的来源。当前没有另行纳入角色立绘、字体或其他美术资源。
+原始图片为 1254×1254 RGBA PNG，SHA-256 为 `4ad4560d6b4092733578bf64543c50d8205e1c0ebf7b624e4bc56d5384a72e78`。文件按原始字节纳入，未裁剪、重绘、改色、缩放或压缩；本次政策更新不修改图片文件。自 0.5.0 起，Hub 蜂窝入口也使用同一图标。本记录据实保留 SheepSheep 提供与指定的来源，不虚构未提供的人类画师、第三方版权人或创作者署名，也不将 Hub 图片的生成来源推定为本图片的来源。当前没有另行纳入角色立绘或字体。同步中心主视觉的来源见下节。
 
 软件代码采用 **GPL-3.0-or-later**，完整文本见 [LICENSE](LICENSE)，“or later”的选择见 [README.md](README.md)。`assets/` 中的 CSS、HTML、软件配置及其他软件代码继续适用 GPL；未来新增的美术文件应另行记录具体文件、来源及使用规则，不能仅凭位于同一目录就推定授权。软件贡献者的版权与来源记录保持不变。
+
+## 同步中心装饰图
+
+[assets/sync-center-astrolabe.jpg](assets/sync-center-astrolabe.jpg) 为 1.2.0 同步中心制作的原创装饰图。使用 ImageGen 生成青色晶体与旧金星盘，再等比缩放并转为 JPEG，内嵌于脚本以便离线使用。图中包含为本界面绘制的抽象图形；《英雄联盟》和 Behance 案例用于视觉参考。该图随本项目按 GPL-3.0-or-later 分发。
 
 ## 素材使用范围
 

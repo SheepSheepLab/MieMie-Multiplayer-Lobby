@@ -1,5 +1,6 @@
 import {closeLobbyModal,showLobbyModal} from './presentation/lobby-modal';
 import {createDialogMotion} from './presentation/dialog-motion';
+import {createRoomOverlay} from './room-overlay';
 
 type Question = {title: string; description: string; confirm: string; danger?: boolean};
 
@@ -25,13 +26,20 @@ export function createLobbyConfirmation(doc: Document) {
   const accept = dialog.querySelector<HTMLButtonElement>('[data-confirm-accept]')!;
   let complete: ((accepted: boolean) => void) | undefined;
   let origin: HTMLElement | undefined;
+  let page: ReturnType<typeof createRoomOverlay> | undefined;
 
   function resolve(accepted: boolean) {
     const finish = complete;
     if (!finish) return false;
     complete = undefined;
     motion.reset();
-    closeLobbyModal(dialog);
+    if (page) {
+      dialog.removeAttribute('open');
+      dialog.classList.remove('mm-confirmation-inline');
+      doc.body.append(dialog);
+      page.dispose();
+      page = undefined;
+    } else closeLobbyModal(dialog);
     if (origin?.isConnected) origin.focus({preventScroll: true});
     origin = undefined;
     finish(accepted);
@@ -55,8 +63,17 @@ export function createLobbyConfirmation(doc: Document) {
       accept.textContent = question.confirm;
       accept.classList.toggle('danger', !!question.danger);
       origin = trigger;
-      showLobbyModal(dialog);
-      motion.enter();
+      const view=trigger?.closest<HTMLElement>('.mm-room-page-view,.mm-frame');
+      if (view?.parentElement && trigger) {
+        page=createRoomOverlay(view.parentElement,view,'mm-confirmation-page','mm-confirm-title');
+        dialog.classList.add('mm-confirmation-inline');
+        dialog.setAttribute('open','');
+        page.sheet.append(dialog);
+        page.open(trigger);
+      } else {
+        showLobbyModal(dialog);
+        motion.enter();
+      }
       cancel.focus({preventScroll: true});
       return new Promise<boolean>(finish => { complete = finish; });
     },

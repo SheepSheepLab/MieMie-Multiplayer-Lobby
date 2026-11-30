@@ -21,6 +21,7 @@ const outline='导演安排：队员走进旧车站。';
 const draft='初稿：他们走到旧站台。';
 const polished='润色：踏过雨水洇湿的石板，他们来到旧站台。';
 const completion=content=>({choices:[{message:{role:'assistant',content},finish_reason:'stop'}]});
+const streamWriter=process.env.MIEMIE_TEST_STREAM==='1';
 const probe={type:'script',name:'脚本同步 V2 验收扩展',enabled:true,content:
 `
   const host=window.parent;
@@ -101,8 +102,14 @@ try {
       }
       if (url.origin===origin && url.pathname==='/api/backends/chat-completions/generate') {
         assert.ok(isHost);
-        modelRequests.push({kind:'writer',request:route.request().postDataJSON()});
-        return route.fulfill({json:completion('<story_scene>'+draft+'</story_scene><user0><status>房主专属</status></user0><user1><status>来宾专属</status></user1>')});
+        const request=route.request().postDataJSON();
+        modelRequests.push({kind:'writer',request});
+        const story='<story_scene>'+draft+'</story_scene>';
+        const statuses='<user0><status>房主专属</status></user0><user1><status>来宾专属</status></user1>';
+        if(!request.stream)return route.fulfill({json:completion(story+statuses)});
+        const frames=[{choices:[{delta:{content:story}}]},{choices:[{delta:{content:statuses}}]},
+          {choices:[{delta:{},finish_reason:'stop'}]}];
+        return route.fulfill({contentType:'text/event-stream',body:frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join('')+'data: [DONE]\n\n'});
       }
       if (url.pathname.endsWith('/log.js') && url.hostname.endsWith('jsdelivr.net')) return route.fulfill({body: ''});
       if (url.origin === origin || url.origin === 'http://127.0.0.1:' + network.port || ['blob:', 'data:'].includes(url.protocol)) return route.continue();
@@ -164,16 +171,12 @@ try {
     const replacedLobby=await page.evaluate(artifacts => {
       window.__lobbyBeforeAcceptanceInstall=window.__miemieMultiplayerLobbyV1;
       const existing=TavernHelper.getScriptTrees({type:'global'});
-      const additional=artifacts.filter(artifact=>!existing.some(row=>row.name===artifact.name));
-      let edited=false;
-      const kept=existing.map(row=>{
-        const candidate=artifacts.find(artifact=>artifact.name===row.name);
-        if(!candidate||candidate.content===row.content)return row;
-        edited=true;
-        return {...row,content:candidate.content};
-      });
-      if(edited||additional.length)TavernHelper.replaceScriptTrees([...kept,...additional],{type:'global'});
-      return !existing.some(row=>row.name===artifacts[0].name&&row.content===artifacts[0].content);
+      const belongsToTest=row=>artifacts.some(artifact=>row.id===artifact.id||row.name===artifact.name)
+        ||/^咩咩(?:联机大厅|故事导演|润色与翻译|润色助手) \d/.test(row.name);
+      const lobbyChanged=!existing.some(row=>row.id===artifacts[0].id&&row.content===artifacts[0].content);
+      const unchanged=artifacts.every(artifact=>existing.some(row=>row.id===artifact.id&&row.content===artifact.content));
+      if(!unchanged)TavernHelper.replaceScriptTrees([...existing.filter(row=>!belongsToTest(row)),...artifacts],{type:'global'});
+      return lobbyChanged;
     },isHost?[script,director,polisher,probe]:[script,probe]);
     try{await page.waitForFunction(replaced=>!!window.__miemieMultiplayerLobbyV1
       &&(!replaced||window.__miemieMultiplayerLobbyV1!==window.__lobbyBeforeAcceptanceInstall),replacedLobby);}
@@ -217,7 +220,10 @@ try {
     set('#meeme-translation [data-base]',origin+'/fixture/polisher');
     set('#meeme-translation [data-model]','Polisher acceptance');
     click('#meeme-translation [data-save-config]');
-    click('#meeme-translation [data-prompt-id="meeme-builtin-polish"] .mt-prompt-select');
+    const polisher=document.querySelector('#meeme-translation');
+    const template=polisher.querySelector('[data-prompt-id="meeme-builtin-polish"] .mt-prompt-select');
+    if(template)template.click();
+    else polisher.querySelector('[data-mode]')?.click();
   },hostOrigin);
   assert.equal(await host.page.locator('[data-sp-toggle]').getAttribute('data-on'),'true',
     await host.page.locator('[data-sp-status]').textContent());
@@ -233,15 +239,20 @@ try {
   await guest.main.locator('[data-field="password"]').fill(fixturePassword);
   await guest.click('join');
   const confirmMap=guest.main.locator('[data-act="map-confirm"]');
-  const mapReady=guest.main.getByText('地图已同步 · 联机对话已打开');
+  const mapReady=guest.main.getByRole('button',{name:'房间资源',exact:true})
+    .or(guest.main.getByText('地图已同步 · 联机对话已打开'));
+  const mapError=guest.main.locator('[data-act="map-retry"]');
   async function approveMap(){
+    const carrier=guest.main.locator('[data-room-character]');
+    if(await carrier.isVisible()&&!await carrier.inputValue())await carrier.selectOption({index:0});
     await confirmMap.click();
     const approval=guest.page.locator('.TH-popup .popup-button-ok:visible').first();
     await Promise.race([approval.waitFor(),mapReady.waitFor({state:'attached'})]);
     if(await approval.isVisible())await approval.click();
     await guest.open();
   }
-  await guest.main.getByText(/地图已同步|随包脚本可在你的酒馆中运行/).first().waitFor();
+  await confirmMap.or(mapReady).or(mapError).first().waitFor();
+  assert.equal(await mapError.isVisible(),false,await guest.main.innerText());
   if(await confirmMap.isVisible())await approveMap();
   await mapReady.waitFor();
   try{await guest.page.waitForFunction(()=>!!window.__syncProbe?.port?.channelId);}catch(error){
@@ -294,21 +305,38 @@ try {
 
 
   await openRound(host);
+  await host.page.evaluate(async shouldStream=>{
+    const st=await import('/script.js');
+    const toggle=document.querySelector('#stream_toggle');
+    toggle.checked=shouldStream;
+    toggle.dispatchEvent(new Event('change',{bubbles:true}));
+    st.setOnlineStatus('Valid');
+  },streamWriter);
   await action(host).locator('[data-field="action"]').fill('房主先调查站台');
   await actionClick(host,'action');
   await openRound(guest);
   await action(guest).locator('[data-field="action"]').fill('来宾观察铁道');
   await actionClick(guest,'action');
-  await actionClick(host,'generate');
   const floor = player=>player.page.evaluate(()=>SillyTavern.getContext().chat.flatMap((m,index)=>
     m.extra?.miemie_lobby_result?[{id:m.extra.miemie_lobby_result,index,text:m.mes,revision:m.extra.miemie_lobby_display_revision}]:[]));
   const waitForText = (player,text)=>player.page.waitForFunction(
     text=>SillyTavern.getContext().chat.some(m=>m.extra?.miemie_lobby_result&&m.mes.includes(text)),text);
+  if(process.env.MIEMIE_TEST_LEGACY_DIRECTOR==='1'){
+    await action(host).getByText('故事导演未能识别本轮联机请求。行动已保留，房主可关闭故事导演后重试。').waitFor();
+    assert.deepEqual(modelRequests,[]);
+    await host.page.evaluate(()=>document.querySelector('[data-sp-toggle]').click());
+    await actionClick(host,'generate');
+    await waitForText(guest,draft);
+    assert.deepEqual(modelRequests.map(row=>row.kind),['writer']);
+    assert.equal((await floor(guest)).length,1);
+    console.log('PASS unsupported Director reported correctly, actions retained and recovered on retry');
+  }else{
   try{await waitForText(guest,draft);}catch(error){
     console.error('After generate',modelRequests.map(x=>x.kind),await host.page.locator('[data-sp-status]').textContent(),(await action(host).innerText()).slice(-1200));
     throw error;
   }
   assert.deepEqual(modelRequests.map(x=>x.kind),['director','writer']);
+  assert.equal(modelRequests[1].request.stream,streamWriter);
   assert.ok(modelRequests[1].request.messages.some(m=>m.role==='user'&&m.content.includes(outline)));
   const [first]=await floor(guest);
   await guest.page.waitForFunction(text=>window.__syncProbe.received.some(row=>row.key==='scene'&&row.data===text),draft);
@@ -342,9 +370,10 @@ try {
   const scenes=await guest.page.evaluate(()=>window.__syncProbe.received.filter(row=>row.key==='scene'&&row.data).map(row=>row.data));
   assert.deepEqual(scenes,[draft,polished]);
   await guest.reload();
+  await guest.click('open:library');
   await guest.main.locator('[data-field="resumePassword"]').fill(fixturePassword);
-  await guest.click('resume-guest');
-  await guest.main.getByText('地图已同步 · 联机对话已打开').waitFor();
+  await guest.main.locator('[data-act^="resume-room:"]').click();
+  await mapReady.waitFor();
   await guest.page.waitForFunction(()=>window.__syncProbe?.received.some(row=>row.key==='status'&&row.data?.phase==='润色后'));
   assert.deepEqual(await floor(guest),second);
   await guest.page.waitForFunction(text=>window.__syncProbe.received.some(row=>row.key==='scene'&&row.data===text),polished);
@@ -352,6 +381,7 @@ try {
   assert.deepEqual(replay,{scene:polished,status:{phase:'润色后'}});
   assert.deepEqual(errors,[]);
   console.log('PASS repeated writes deduplicated, and a rejoined guest recovered the exact latest state');
+  }
 } finally {
   await browser?.close();
   signalServer?.close();

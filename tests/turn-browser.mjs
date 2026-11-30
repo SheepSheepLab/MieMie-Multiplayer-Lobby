@@ -98,8 +98,6 @@ try{
  await host.evaluate(async()=>{await c.start();c.send('action',{content:'房主行动'});});
  await guest.waitForFunction(()=>c.view.phase==='actions');
  await guest.evaluate(()=>c.send('action',{content:'来宾行动'}));
- await host.waitForFunction(()=>c.view.phase==='ready');
- await host.evaluate(()=>c.generate());
  await guest.waitForFunction(()=>c.view.results.length===1);
  assert.equal(await guest.evaluate(()=>c.view.results[0].status),'<status>user1专属状态</status>');
  await host.evaluate(()=>c.end());

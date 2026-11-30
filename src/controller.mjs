@@ -29,6 +29,7 @@ const maxJsonFrameBytes=16300;
 const countdownDuration=15000;
 const frameEncoder=new TextEncoder();
 const nativeSource='tavern-native';
+const isRoundCommand=type=>['action','propose-vote','cast-vote'].includes(type);
 const resultKey=result=>result.id+':'+(result.variant??0)+':'+(result.displayRevision??0);
 const transcriptKey=result=>resultKey(result)+':'+(result.moneyRevision??0);
 function publicStory(message,privateStatus) {
@@ -42,7 +43,7 @@ export class Controller {
  constructor(storage,adapter,notify=()=>{},transport={identity,openPeer,allocatePeer},session){
   Object.assign(this,{storage,adapter,notify,transport,connections:new Map(),waiting:new Set(),requests:new Map(),pending:[],
    resultStreams:new WeakSet(),resultFrames:new WeakMap(),
-   guestResume:createGuestResume(session),hostChatPaused:false,mode:'none',view:null,connected:false,closed:true,config:{},epoch:0,chatError:''});
+   guestResume:createGuestResume(session),hostChatPaused:false,mode:'none',view:null,connected:false,closed:true,config:{},epoch:0,actionError:'',chatError:''});
   this.diagnostics=[];
   this.library=roomLibrary(storage);this.presence=new Map();
   this.processors=createRoundProcessors(()=>{if(this.room)this.broadcast();});
@@ -312,10 +313,12 @@ export class Controller {
    return;
   }
   if(m.type==='ack'||m.type==='error'){
-   const chat=this.requests.get(m.requestId)?.type==='chat';
+   const requestType=this.requests.get(m.requestId)?.type;
+   const chat=requestType==='chat';
    this.requests.delete(m.requestId);
    if(m.type==='error'){
     if(chat)this.chatError=m.message;
+    else if(isRoundCommand(requestType))this.actionError=m.message;
     else this.error=m.message;
    }
    this.emit(chat?'chat':undefined);
@@ -330,6 +333,7 @@ export class Controller {
    this.seatedConnection=this.connection;
    if(!this.view||m.view.id!==this.view.id||m.view.revision>=this.view.revision){
     const sameRoom=this.view?.id===m.view.id;
+    if(!sameRoom||m.view.round!==this.view.round||m.view.phase!==this.view.phase)this.actionError='';
     if(!Array.isArray(m.view.results)){
      if(!sameRoom||this.myId!==m.myId)return;
      m.view.results=this.view.results;
@@ -604,7 +608,8 @@ export class Controller {
  }
  async syncTranscript(){
   const binding=this.chatBinding(),view=this.view;
-  if(this.transcriptTask||this.transcriptError||!binding||!view?.map||!view.results.length||!this.adapter.matchesChat(binding)
+  if(this.transcriptTask||this.transcriptError||!binding||!view?.map||!this.adapter.matchesChat(binding)
+    ||(!view.results.length&&this.mode!=='host')
     ||(this.mode==='guest'&&this.mapSync?.state!=='ready')||this.room?.state.operation?.kind==='branch')return;
   const task=this.transcriptTask={};
   const current=()=>this.transcriptTask===task&&view.id===this.view?.id&&!this.closed;
@@ -613,6 +618,10 @@ export class Controller {
    const branchFloor=switchingBranch?view.results.findIndex(result=>result.id===view.branch.resultId):-1;
    const results=branchFloor<0?view.results:view.results.slice(0,branchFloor+1);
    const host=this.mode==='host',deferMoneyFor=switchingBranch?view.branch.id:null;
+   if(host&&view.phase!=='generating'&&this.adapter.discardNativeRound){
+    await this.adapter.discardNativeRound(binding,new Set(results.map(row=>row.id)));
+    if(!current())return;
+   }
    const pending=this.adapter.pendingRounds?.(binding,results,{host,deferMoneyFor})??results;
    for(const result of pending){
     if(!current()||!await this.adapter.appendRound(binding,result,{host,
@@ -792,7 +801,8 @@ export class Controller {
   if(type==='chat'){
    this.chatError='';
    fields={...fields,content:chatMessageText(fields.content)};
-  }else this.error='';
+  }else if(isRoundCommand(type))this.actionError='';
+  else this.error='';
   if(type==='action'&&privateActionMode(this.view?.actionVisibility)){
    if(!this.view.encodeHiddenActions)throw Error('请让房主更新联机大厅后再提交隐藏行动');
    fields={segments:prepareActionSegments(fields.content,this.view.actionVisibility)};
@@ -1112,6 +1122,7 @@ export class Controller {
   for(const conn of this.waiting)if(conn.open)conn.send(this.seatSnapshot());
   this.broadcastGame(false);
   this.emit();
+  this.scheduleGeneration();
  }
  broadcastChat(message){
   const {id:roomId,chatEpoch,revision,chat}=this.room.state;
@@ -1188,15 +1199,53 @@ export class Controller {
   }
   this.broadcast();
  }
- async generate(){
+ scheduleGeneration(){
+  const room=this.room;
+  const ready=()=>this.mode==='host'&&this.room===room&&this.connected&&!this.hostChatPaused
+   &&room?.state.phase==='ready'&&this.mapsReady(false)&&this.generationPreparation?.room!==room;
+  if(!ready()||this.queuedGeneration===room)return;
+  this.queuedGeneration=room;
+  queueMicrotask(()=>{
+   if(this.queuedGeneration!==room)return;
+   this.queuedGeneration=null;
+   if(ready())void this.generate({automatic:true});
+  });
+ }
+ async generate({automatic=false}={}){
   this.requireHost();
   const room=this.room;
-  this.refreshHostChat();
-  if(this.hostChatPaused)throw Error(returnToChat);
-  if(this.mapWire)await this.refreshRoomMap();
-  if(this.room!==room||this.closed)return;
-  if(!this.mapsReady(false))throw Error('请等待在线队友完成地图同步');
-  await this.generateAttempt(room,room.beginGeneration());
+  if(this.generationPreparation?.room===room)return;
+  const preparation={room};
+  this.generationPreparation=preparation;
+  try{
+   this.refreshHostChat();
+   if(this.hostChatPaused){
+    if(automatic)return;
+    throw Error(returnToChat);
+   }
+   if(this.mapWire)await this.refreshRoomMap();
+   if(this.room!==room||this.closed)return;
+   this.refreshHostChat();
+   if(this.hostChatPaused||!this.mapsReady(false)){
+    if(automatic)return;
+    throw Error(this.hostChatPaused?returnToChat:'请等待在线队友完成地图同步');
+   }
+   if(automatic&&room.state.phase!=='ready')return;
+   const attempt=room.beginGeneration();
+   this.generationPreparation=null;
+   await this.generateAttempt(room,attempt);
+  }catch(error){
+   if(!automatic)throw error;
+   if(this.room===room&&!this.closed&&room.state.phase==='ready'){
+    room.failBeforeGeneration(error?.message??error);
+    this.broadcast();
+   }
+  }finally{
+   if(this.generationPreparation===preparation){
+    this.generationPreparation=null;
+    this.scheduleGeneration();
+   }
+  }
  }
  toggleProcessor(id){
   this.requireHost();
@@ -1218,7 +1267,7 @@ export class Controller {
   try{
    const state=reroll?{...room.state,results:room.state.results.slice(0,-1)}:room.state;
    let raw;
-   try{raw=await this.adapter.generate(state,diagnostic);}
+   try{raw=await this.adapter.generate(state,diagnostic,current);}
    catch(error){
     throw providerFailure(providerFields(error?.response?.data??error,error))??error;
    }
@@ -1250,9 +1299,12 @@ export class Controller {
    const record={开始时间:new Date(diagnostic.start).toISOString(),耗时毫秒:end-diagnostic.start,
     回合:reroll?room.state.round-1:room.state.round,席位:room.state.frozen?.players.map(p=>'user'+p.seat),
     阶段:stage,提示类别:failure.category,环境:diagnostic.environment??null,请求:diagnostic.request??null,
+    ...(diagnostic.transport?{传输:diagnostic.transport}:{}),
     大厅收到的正文:diagnostic.reply??null,TT日志:log};
    this.diagnostics=[record,...this.diagnostics].slice(0,3);
    room.fail(attempt,failure.message);
+  }finally{
+   if(!current()&&this.room===room&&!this.closed)void this.syncTranscript();
   }
   this.broadcast();
  }
@@ -1316,7 +1368,15 @@ export class Controller {
   if(room.state.phase==='generating'||room.state.operation)throw Error('请等待本轮处理完成');
   const previous=room.state.originChat,linked=this.adapter.matchesChat?.(room.state);
   this.save();this.close();
-  if(previous&&linked)await this.adapter.openLinkedChat({chatRef:previous},()=>this.closed);
+  if(!previous||!linked)return true;
+  const epoch=this.epoch;
+  const current=()=>this.closed&&this.epoch===epoch;
+  try{
+   return await this.adapter.restoreHostOrigin(room.state,current);
+  }catch(error){
+   console.warn('[咩咩联机大厅] 已退房，恢复单人对话失败',error);
+   return !current();
+  }
  }
  async end(){
   this.requireHost();const room=this.room;
@@ -1386,7 +1446,8 @@ export class Controller {
  }
  close(){
   this.diagnostics=[];
-  this.inventoryWire=null;this.inventory=null;this.browsing=null;this.chatError='';
+  this.queuedGeneration=null;this.generationPreparation=null;
+  this.inventoryWire=null;this.inventory=null;this.actionError='';this.chatError='';
   this.resultCache=null;
   clearTimeout(this.gameTimer);this.gameRequest?.finish();this.gameRequest=null;
   this.gameView=null;this.gameError='';this.gameRevision=0;this.gameRestoring=false;

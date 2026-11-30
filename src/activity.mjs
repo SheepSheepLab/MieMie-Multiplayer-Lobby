@@ -11,8 +11,8 @@ export function turnState(view,myId,connected,isHost){
  if(canAct)return {attention:true,label:'轮到你行动',canAct:true};
  if(view.hostChatPaused&&['ready','error'].includes(view.phase))
   return {attention:false,label:isHost?'返回联机聊天后继续':'等待房主返回联机聊天',canAct:false};
- if(isHost&&['ready','error'].includes(view.phase))return {attention:true,label:view.phase==='error'?'需要重试生成':'行动已收齐 · 可以生成',canAct:false};
- return {attention:false,canAct:false,label:({lobby:'等待队伍集结','host-action':'等待房主先行动',actions:submitted?'行动已锁定 · 等待队友':'等待队友行动',ready:'等待房主生成',generating:'剧情正在生成',error:'等待房主重试',ended:'联机已结束'})[view.phase]||'等待下一回合'};
+ if(isHost&&view.phase==='error')return {attention:true,label:'需要重试生成',canAct:false};
+ return {attention:false,canAct:false,label:({lobby:'等待队伍集结','host-action':'等待房主先行动',actions:submitted?'行动已锁定 · 等待队友':'等待队友行动',ready:'行动已锁定 · 即将自动生成',generating:'剧情正在生成',error:'等待房主重试',ended:'联机已结束'})[view.phase]||'等待下一回合'};
 }
 export function createActivityTracker(){
  let roomId=null,epoch=null,seen=new Set(),storyVersion=null;

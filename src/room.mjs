@@ -197,6 +197,10 @@ export class Room {
     if(!['ready','error'].includes(this.state.phase)||!this.state.frozen) throw new Error('本轮尚未收齐行动');
     return this.change(s=>{s.phase='generating';s.generationKind=null;s.error='';s.attemptId=uuid();s.moneyBaseline=captureMoneyBaseline(s);return s.attemptId;});
   }
+  failBeforeGeneration(error) {
+    if(this.state.phase!=='ready')return;
+    this.change(s=>{s.phase='error';s.error=String(error).slice(0,500);});
+  }
   fail(attemptId, error) {
     if(this.state.phase!=='generating'||this.state.attemptId!==attemptId) return;
     this.change(s=>{
@@ -212,7 +216,7 @@ export class Room {
     const parsed=splitReply(raw,this.state.frozen.players);
     return this.change(s=>{
       const prior=s.generationKind==='reroll'?s.results.at(-1):null;
-      const result={id:prior?.id??uuid(),round:prior?.round??s.round,variant:(prior?.variant??-1)+1,raw,
+      const result={id:prior?.id??attemptId,round:prior?.round??s.round,variant:(prior?.variant??-1)+1,raw,
         story:parsed.story,players:parsed.players,actions:structuredClone(s.frozen.actions)};
       commitMoneyStatus(s,result,!!prior);
       delete s.moneyBaseline;

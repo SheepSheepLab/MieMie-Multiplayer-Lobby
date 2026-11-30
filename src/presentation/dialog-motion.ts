@@ -1,7 +1,7 @@
 export const easeOut = 'cubic-bezier(.17,.82,.28,1)';
 export const easeIn = 'cubic-bezier(.42,0,1,1)';
 
-export function createDialogMotion(element: HTMLElement, fadeOnly = false) {
+export function createDialogMotion(element: HTMLElement, fadeOnly = false, tuckedFrame?: () => Keyframe) {
   const host = element.ownerDocument.defaultView!;
   const still = { opacity: 1, transform: 'none' };
   const tucked = { opacity: 0, transform: fadeOnly ? 'none' : 'translateY(8px) scale(.98)' };
@@ -23,7 +23,7 @@ export function createDialogMotion(element: HTMLElement, fadeOnly = false) {
     reset,
     enter() {
       reset();
-      const current = animation = play([tucked, still], 240, easeOut);
+      const current = animation = play([tuckedFrame?.()??tucked, still], 240, easeOut);
       if (current) void current.finished.then(() => {
         if (animation === current) reset();
       }, () => {});
@@ -33,7 +33,7 @@ export function createDialogMotion(element: HTMLElement, fadeOnly = false) {
       const { opacity, transform } = host.getComputedStyle(element);
       reset();
       leaving = true;
-      const current = animation = play([{ opacity, transform }, tucked], 160, easeIn);
+      const current = animation = play([{ opacity, transform }, tuckedFrame?.()??tucked], 160, easeIn);
       if (!current) {
         reset();
         done();

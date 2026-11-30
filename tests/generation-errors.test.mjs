@@ -37,6 +37,7 @@ test('未知原因、空响应、仅含关键词的剧情、单人或重复标�
   assert.equal(classifyFailure(missing,{结束原因:'STOP',拦截原因:'BLOCK_REASON_UNSPECIFIED'},'状态栏校验'),missing);
   assert.equal(classifyFailure(Error('disk full'),{返回码:524},'回合处理与写入').category,'回合处理与写入');
   assert.equal(providerFailure(providerFields({},Error('卡号 524 无法读取'))),null);
+  assert.equal(providerFailure(providerFields({},Error('Got response status 524'))).category,'524');
 });
 test('控制器等到对应日志后只发布一次正确错误，取消或换房后的日志不会覆盖新状态',async()=>{
   for(const stale of [false,true]){
@@ -70,5 +71,8 @@ test('笼统失败记录不能覆盖更具体的超时或网络错误；接口�
   assert.equal(classifyFailure(new GenerationError('524','超时'),log,'房主生成').category,'524');
   assert.equal(classifyFailure(missing,log,'状态栏校验').category,'请求失败');
   assert.equal(classifyFailure(missing,{接口正文:{完整席位:['user0']}},'状态栏校验',{完整席位:[]}).category,'接口与大厅收到的席位不同');
+  const director=classifyFailure(Error('故事导演：缺少有效的本轮请求标记，请重新发送。'),log,'房主生成');
+  assert.equal(director.category,'故事导演未识别联机请求');
+  assert.match(director.message,/行动已保留.*关闭故事导演后重试/);
   assert.throws(()=>generationReply({candidates:[{content:{parts:'unexpected'}}]}),e=>e.category==='没有正文');
 });

@@ -29,6 +29,17 @@ export function roomInventory(map,previous=[]){
     const key=i=>JSON.stringify([i.kind,i.data?.id??i.name]);
     const current=new Set(items.map(key));
     const old=previous.find(g=>g.title===title)?.items??[];
-    return {title,items:[...items,...old.filter(i=>!current.has(key(i))).map(i=>({...i,active:false}))]};
+    return {title,items:[...items,...old.filter(i=>!current.has(key(i))).map(i=>({...i,active:false,retained:true}))]};
   });
+}
+
+
+// The parent and its current bindings always open the same resource bundle.
+export function bundleForResource(group,item) {
+  if(!item)return null;
+  const parent=['角色卡','预设'].includes(group.title)&&group.items.find(row=>row.kind===group.title&&row.data!=null);
+  if(!parent||item.retained||(item.active===false&&item.retained===undefined)){
+    return {root:item,items:[item],bound:false};
+  }
+  return {root:parent,items:group.items.filter(row=>!row.retained&&row.data!=null&&row.active!==false),bound:true};
 }

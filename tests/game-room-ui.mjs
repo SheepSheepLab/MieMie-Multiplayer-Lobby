@@ -31,6 +31,7 @@ async function run(){
     page.setDefaultTimeout(12000);
     page.on('pageerror',error=>errors.push(error.message));
     await page.addInitScript(name=>{
+      if(window.top!==window||location.protocol!=='http:')return;
       window.gameAudioHits=[];
       const audio=window.AudioContext??window.webkitAudioContext;
       if(audio) {
@@ -40,36 +41,44 @@ async function run(){
           return createBuffer.call(this,channels,length,rate);
         };
       }
-      const cards=new Map([['fixture.png',{spec:'chara_card_v2',spec_version:'2.0',data:{name:'游戏测试',extensions:{}}}]]);
+      const avatar='fixture.png';
       let chat='独立测试对话';
+      const card={spec:'chara_card_v2',spec_version:'2.0',data:{name:'游戏测试',extensions:{}}};
+      const chats=JSON.parse(localStorage.getItem('fixture-chats')??'{}');
       const context = {
         name1:name, characterId:0, getCurrentChatId:()=>chat, chat:[],
+        characters:[{avatar,name:card.data.name,data:card.data}],
+        getCharacters:async()=>{}, selectCharacterById:async()=>{},
         getRequestHeaders:()=>({'Content-Type':'application/json'}),
-        getCharacters:async()=>{context.characters=[...cards].map(([avatar,{data}])=>({avatar,name:data.name,data}));},
-        selectCharacterById:async id=>{context.characterId=id;},
-        openCharacterChat:async id=>{chat=id;},
+        openCharacterChat:async id=>{
+          chat=id;
+          const [header,...messages]=chats[id]??[];
+          context.chat=structuredClone(messages);
+          context.chatMetadata=structuredClone(header?.chat_metadata??{});
+        },
         eventTypes:{CHAT_COMPLETION_SETTINGS_READY:'prompt'},
         macros:{engine:{addPreProcessor(){},removePreProcessor(){}}},
         powerUserSettings:{experimental_macro_engine:true,personas:{test:name},persona_descriptions:{test:{description:'棋手'}}},
       };
-      void context.getCharacters();
       window.SillyTavern = {getContext:()=>context};
-      window.TavernHelper = {
-        generate:async()=>'',getCharWorldbookNames:()=>({primary:null,additional:[]}),getChatWorldbookName:()=>null,
-        getWorldbookNames:()=>[],createWorldbook:async()=>true,rebindCharWorldbooks:async()=>{},rebindChatWorldbook:async()=>{},
+      window.TavernHelper = {generate:async()=>'',getCharWorldbookNames:()=>({primary:null,additional:[]}),
+        getChatWorldbookName:()=>null,getWorldbookNames:()=>[],getScriptTrees:()=>[],
       };
       const nativeFetch=window.fetch.bind(window);
-      const canvas=document.createElement('canvas');canvas.width=canvas.height=4;
-      const avatar=nativeFetch(canvas.toDataURL()).then(response=>response.blob());
+      const image=document.createElement('canvas');
+      image.width=image.height=4;
+      image.getContext('2d').fillRect(0,0,4,4);
       window.fetch=async(url,options)=>{
-        if(String(url).startsWith('/thumbnail?'))return new Response(await avatar);
-        if(url==='/api/characters/export')return Response.json(cards.get(JSON.parse(options.body).avatar_url));
-        if(url==='/api/characters/import'){
-          const file=options.body.get('preserved_name');
-          cards.set(file,JSON.parse(await options.body.get('avatar').text()));
-          return Response.json({file_name:file});
+        if(String(url).startsWith('/thumbnail?'))return nativeFetch(image.toDataURL());
+        if(url==='/api/characters/export')return Response.json(card);
+        if(url==='/api/characters/chats')return Response.json(Object.keys(chats).map(file_id=>({file_id})));
+        if(url==='/api/chats/get')return Response.json(chats[JSON.parse(options.body).file_name]??[]);
+        if(url==='/api/chats/save'){
+          const {file_name,chat}=JSON.parse(options.body);
+          chats[file_name]=chat;
+          localStorage.setItem('fixture-chats',JSON.stringify(chats));
+          return Response.json({result:'ok'});
         }
-        if(url==='/api/characters/edit-avatar')return Response.json({ok:true});
         return nativeFetch(url,options);
       };
     },name);
@@ -108,7 +117,9 @@ async function run(){
   ]);
   await host.control('entry:create').click();
   await host.control('host').click();
-  const invite = await host.main.locator('.mm-invite').inputValue();
+  const invite = await host.main.locator('.mm-invite').inputValue().catch(async error=>{
+    throw Error(await host.main.innerText(),{cause:error});
+  });
   assert.equal(await host.control('open:games').count(),0);
   async function joinRoom(player) {
     await player.openLobby();
@@ -118,9 +129,20 @@ async function run(){
     await advanced.click();
     await player.field('invite').fill(invite);
     await player.control('join').click();
-    try{await player.main.getByText('地图已同步 · 联机对话已打开').waitFor();}
+    try{await player.main.locator('.mm-seat.mine').waitFor();}
     catch(error){throw Error(await player.main.innerText(),{cause:error});}
+    const approve=player.control('map-confirm'),ready=player.main.getByRole('button',{name:'房间资源',exact:true});
+    await approve.or(ready).first().waitFor();
+    if(await approve.isVisible()){
+      await player.main.locator('[data-room-character]').selectOption('fixture.png');
+      await approve.click();
+      await ready.waitFor();
+    }
     await player.openGames();
+  }
+  async function resumeRoom(player){
+    await player.control('open:library').click();
+    await player.main.locator('[data-act^="resume-room:"]').click();
   }
   async function leaveRoom(player,name) {
     await player.game('hide').click();
@@ -394,7 +416,7 @@ async function run(){
   await guest.page.reload();
   await guest.boot();
   await host.games.getByText(/等待 弈秋 重连/).waitFor();
-  await guest.control('resume-guest').click();
+  await resumeRoom(guest);
   await guest.openGames();
   await guest.cell(36).getByText('兵').waitFor();
   await guest.games.locator('[data-table-seat="0"] [data-captured-piece="bp"]').waitFor();
@@ -404,14 +426,14 @@ async function run(){
   for(const player of [guest,viewer]) await player.page.goto('about:blank');
   await host.page.reload();
   await host.boot();
-  await host.control('restore').click();
+  await resumeRoom(host);
   await host.openGames();
   await host.cell(36).getByText('兵').waitFor();
   assert.match(await host.game('sound').innerText(),/已关闭/);
   for(const player of [guest,viewer]) {
     await player.page.goto(base);
     await player.boot();
-    await player.control('resume-guest').click();
+    await resumeRoom(player);
     await player.openGames();
     await player.cell(36).getByText('兵').waitFor();
   }
@@ -511,7 +533,7 @@ async function run(){
         const initialHand = await guest.games.locator('.mm-card-hand .mm-card-face').evaluateAll(cards=>cards.map(card=>card.getAttribute('aria-label')?.split('，')[0]));
         await guest.page.reload();
         await guest.boot();
-        await guest.control('resume-guest').click();
+        await resumeRoom(guest);
         await guest.openGames();
         await guest.games.locator('.mm-card-hand').waitFor();
         assert.deepEqual(await guest.games.locator('.mm-card-hand .mm-card-face').evaluateAll(cards=>cards.map(card=>card.getAttribute('aria-label')?.split('，')[0])),initialHand);
@@ -569,7 +591,7 @@ async function run(){
     const hole=await guest.games.locator('.mm-chip-hand .mm-card-face').evaluateAll(cards=>cards.map(card=>card.getAttribute('aria-label')));
     await guest.page.reload();
     await guest.boot();
-    await guest.control('resume-guest').click();
+    await resumeRoom(guest);
     await guest.openGames();
     await guest.game('move:check').waitFor();
     assert.deepEqual(await guest.games.locator('.mm-chip-hand .mm-card-face').evaluateAll(cards=>cards.map(card=>card.getAttribute('aria-label'))),hole);
@@ -745,7 +767,7 @@ async function run(){
     await guest.page.reload();
     await guest.boot();
     await host.games.getByText(/等待 弈秋 重连/).waitFor();
-    await guest.control('resume-guest').click();
+    await resumeRoom(guest);
     await guest.openGames();
     await guest.games.getByRole('button',{name:/^和牌/}).waitFor();
     assert.deepEqual(await guest.games.locator('.hand-tile').evaluateAll(tiles=>tiles.map(tile=>tile.getAttribute('aria-label'))),hand);
@@ -834,7 +856,7 @@ async function run(){
         await south.page.reload();
         await south.boot();
         await host.games.getByText(/等待 弈秋 重连/).waitFor();
-        await south.control('resume-guest').click();
+        await resumeRoom(south);
         await south.openGames();
         await south.games.getByRole('button',{name:'自摸',exact:true}).waitFor();
         assert.deepEqual(await readHand(),before);

@@ -13,6 +13,7 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
   document.body.append(frame);
   const ST=SillyTavern.getContext();
   const cards=new Map([['fixture.png',{spec:'chara_card_v2',spec_version:'2.0',data:{name:'旧车站',extensions:{}}}]]);
+  const chats=new Map();
   let activeChat='video-fixture';
   async function loadCards(){ST.characters=[...cards].map(([avatar,{data}])=>({avatar,name:data.name,data}));}
   Object.assign(ST,{
@@ -20,7 +21,12 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
     getCurrentChatId:()=>activeChat,
     getCharacters:loadCards,
     selectCharacterById:async id=>{ST.characterId=id;},
-    openCharacterChat:async id=>{activeChat=id;},
+    openCharacterChat:async id=>{
+      activeChat=id;
+      const [header,...messages]=chats.get(ST.characters[ST.characterId]?.avatar+':'+id)??[];
+      ST.chat.splice(0,ST.chat.length,...structuredClone(messages));
+      ST.chatMetadata=structuredClone(header?.chat_metadata??{});
+    },
     updateMessageBlock(){},
   });
   void loadCards();
@@ -31,7 +37,9 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
     createWorldbook:async()=>true,
     rebindCharWorldbooks:async()=>{},
     rebindChatWorldbook:async()=>{},
-    createChatMessages:async messages=>{ST.chat.push(...messages.map(({message,extra})=>({mes:message,extra})));},
+    createChatMessages:async messages=>{
+      ST.chat.push(...messages.map(({role,message,extra})=>({is_user:role==='user',mes:message,extra})));
+    },
     setChatMessages:async messages=>{for(const {message_id,message,extra} of messages)Object.assign(ST.chat[message_id],{mes:message,extra});},
   });
   const canvas=document.createElement('canvas');
@@ -42,6 +50,19 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
   window.fetch=async (url,params)=>{
     if(String(url).startsWith('/thumbnail?'))return new Response(await avatar);
     if(url==='/api/characters/export')return Response.json(cards.get(JSON.parse(params.body).avatar_url));
+    if(url==='/api/characters/chats'){
+      const prefix=JSON.parse(params.body).avatar_url+':';
+      return Response.json([...chats.keys()].filter(key=>key.startsWith(prefix)).map(key=>({file_id:key.slice(prefix.length)})));
+    }
+    if(url==='/api/chats/save'){
+      const {avatar_url,file_name,chat}=JSON.parse(params.body);
+      chats.set(avatar_url+':'+file_name,chat);
+      return Response.json({result:'ok'});
+    }
+    if(url==='/api/chats/get'){
+      const {avatar_url,file_name}=JSON.parse(params.body);
+      return Response.json(chats.get(avatar_url+':'+file_name)??[]);
+    }
     if(url==='/api/characters/import'){
       const fileName=params.body.get('preserved_name');
       cards.set(fileName,JSON.parse(await params.body.get('avatar').text()));
@@ -55,9 +76,23 @@ try{
  const h=await setup('星野','调查员，寻找失踪的妹妹。'),g=await setup('凛','魔术师，调查车站异常。');stamp('01 / 大厅只负责集结：创建房间或加入队伍');await h.locator('.mm-main').screenshot({path:'test-results/session-ui/entry.png'});await pause(1000);
  await h.locator('[data-act="entry:create"]').click();await h.locator('[data-field="title"]').fill('雨夜车站 · 四人调查');await h.locator('[data-field="password"]').fill('miemie2026');await h.locator('[data-act="host"]').click();await h.locator('[data-act="open:visibility"]').click();await h.locator('[data-act="mode:hidden"]').click();await h.getByRole('button',{name:'确认',exact:true}).click();await h.locator('.mm-roomhead').waitFor();await h.locator('[data-act="lock:3"]').click();assert.equal(await h.locator('.mm-seat.locked').count(),1);await h.locator('[data-act="lock:3"]').click();const code=await h.locator('.mm-invite').inputValue();assert.match(code,/^\d{6}$/);
  assert.equal(await h.locator('.mm-main [data-field="action"]').count(),0);assert.equal(await h.locator('.mm-main [data-field="chat"]').count(),0);assert.equal(await h.locator('[data-lobby-tool]').count(),1);
- await g.locator('[data-field="invite"]').fill(code);await g.locator('[data-field="password"]').fill('miemie2026');await g.locator('[data-act="join"]').click();await g.locator('.mm-roomhead').waitFor();await g.getByText('地图已同步 · 联机对话已打开').waitFor();await g.locator('[data-act="ready"]').click();
+ await g.locator('[data-field="invite"]').fill(code);await g.locator('[data-field="password"]').fill('miemie2026');await g.locator('[data-act="join"]').click();await g.locator('.mm-roomhead').waitFor();
+ await g.locator('[data-room-character]').selectOption('fixture.png');
+ await g.locator('[data-act="map-confirm"]').click();
+ await g.getByRole('button',{name:'房间资源',exact:true}).waitFor();await g.locator('[data-act="ready"]').click();
  const bots=[];for(const [i,name]of ['白夜','鸦'].entries()){const p=await(await browser.newContext()).newPage();await p.goto('http://127.0.0.1:18792');await p.evaluate(async({code,seat,name})=>{newController();await c.join(code,{name,description:'演示队友'},seat,{password:'miemie2026'});},{code,seat:i+2,name});await p.waitForFunction(()=>c.view?.map);
-  await p.evaluate(()=>{c.connection.send({type:'map-ready',hash:c.view.map.hash});c.send('ready',{ready:true});});bots.push(p);}
+  await p.evaluate(()=>{
+   let installedHash=null;
+   const acknowledgeMap=()=>{
+    const hash=c.view?.map?.hash;
+    if(!hash||hash===installedHash||!c.connection?.open)return;
+    installedHash=hash;
+    c.connection.send({type:'map-ready',hash});
+   };
+   c.notify=acknowledgeMap;
+   acknowledgeMap();
+   c.send('ready',{ready:true});
+  });bots.push(p);}
  await h.locator('[data-act="start"]:enabled').waitFor();await h.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=0);await h.locator('.mm-main').screenshot({path:'test-results/session-ui/room.png'});stamp('02 / 四人席位、密码、锁位与准备均留在大厅');await pause(1800);
  const inline=page=>page.locator('.mm-inline-action');
  const detail=page=>inline(page).locator('.mm-inline-round');
@@ -224,9 +259,6 @@ try{
  await inline(g).screenshot({path:'test-results/session-ui/action.png'});
  // A live chat arrives while the guest edits an action; the exact input node and caret survive.
  await g.locator('[data-field="action"]').evaluate(e=>{window.actionInput=e;window.actionRound=e.closest('.mm-inline-action').querySelector('.mm-inline-round');e.focus();e.setSelectionRange(4,4);});await bots[0].evaluate(()=>c.send('chat',{content:'我已准备好急救箱，大家注意安全。'}));await g.locator('[data-lobby-tool="chat"] .mm-orb-badge').filter({hasText:'1'}).waitFor();assert.equal(await g.evaluate(()=>window.actionInput===document.querySelector('[data-field="action"]')&&window.actionRound===document.querySelector('.mm-inline-round')),true);assert.equal(await g.locator('[data-field="action"]').evaluate(e=>e.selectionStart),4);assert.ok((await g.locator('[data-field="action"]').inputValue()).includes('薄弱位置'));
- await g.locator('[data-act="action"]').click();for(const p of bots)await p.evaluate(()=>c.send('action',{content:'我调查附近的线索。'}));await h.locator('[data-act="generate"]').waitFor();await h.locator('.mm-inline-action[data-turn]').waitFor();
- assert.equal(await inline(h).getAttribute('data-action-charged'),null);assert.equal(await inline(g).getAttribute('data-action-charged'),null);
- stamp('05 / 收齐行动，房主可从输入区发起生成');assert.ok(!(await g.locator('.mm-inline-action').innerText()).includes('妹妹失踪前搭乘'));await pause(1500);
  // The board advances over the same connection while the AI request is still pending.
  await h.evaluate(()=>{
   const generate=TavernHelper.generate.bind(TavernHelper);
@@ -237,8 +269,14 @@ try{
   TavernHelper.generate=async(...args)=>(await original(...args)).replace(/<\/status><\/user([0-3])>/g,
     (closing,seat)=>'\n💰持有金钱: '+['2金币','1600铜币','430铜币','742铜币'][Number(seat)]+closing);
  });
- await h.locator('[data-act="generate"]').click();
+ await g.locator('[data-act="action"]').click();
+ for(const p of bots)await p.evaluate(()=>c.send('action',{content:'我调查附近的线索。'}));
  await h.waitForFunction(()=>typeof window.releaseFixtureReply==='function');
+ assert.equal(await inline(h).locator('[data-act="generate"]').count(),0);
+ assert.equal(await inline(h).getAttribute('data-action-charged'),null);
+ assert.equal(await inline(g).getAttribute('data-action-charged'),null);
+ assert.doesNotMatch(await inline(g).innerText(),/妹妹失踪前搭乘/);
+ stamp('05 / 收齐行动，由房主自动生成');
  for(const page of [h,g])await inline(page).locator('[data-act="open:games"]').click();
  await chessAction(h,'open').click();
  await chessAction(h,'ready').click();
@@ -308,7 +346,6 @@ try{
     await inline(page).locator('[data-field="action"]').fill(content);
     await inline(page).locator('[data-act="action"]').click();
   }
-  for(const page of bots) await page.evaluate(()=>c.send('action',{content:'继续检查现场。'}));
   await h.evaluate(()=>{
     window.releaseFixtureReply=null;
     TavernHelper.generate=()=>new Promise(resolve=>{
@@ -316,8 +353,10 @@ try{
         .map((money,seat)=>`<user${seat}><status>生命: 20\n💰持有金钱: ${money}\n背包: 保留</status></user${seat}>`).join(''));
     });
   });
-  await inline(h).locator('[data-act="generate"]').click();
-  await h.waitForFunction(()=>typeof window.releaseFixtureReply==='function');
+  for(const page of bots) await page.evaluate(()=>c.send('action',{content:'继续检查现场。'}));
+  await h.waitForFunction(()=>typeof window.releaseFixtureReply==='function').catch(async error=>{
+   throw Error(await inline(h).innerText(),{cause:error});
+  });
   for(const page of [h,g]) await show(page);
   await chessAction(g,'table-menu').click();
   await chessAction(g,'resign').click();

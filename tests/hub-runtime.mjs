@@ -152,7 +152,7 @@ try {
   await inline.locator('[data-act="action"]').click();
   await guest.waitForFunction(() => c.view?.phase === 'actions');
   await guest.evaluate(() => c.send('action', {content: '协助调查'}));
-  await inline.locator('[data-act="generate"]').click();
+  await inline.locator('.mm-generating').waitFor();
   assert.deepEqual(await host.evaluate(() => testHooks()), [1, 2]);
   await inline.screenshot({path: output + '/action.png'});
 

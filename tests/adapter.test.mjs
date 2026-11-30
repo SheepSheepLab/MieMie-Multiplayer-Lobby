@@ -47,6 +47,33 @@ test('原对话缺失或房间已结束时，快捷返回不切换角色或创�
   assert.equal(await adapter.openLinkedChat(target, () => false), false);
 });
 
+test('退房时原单人对话不存在就收起联机对话，并尊重期间切换对话的操作', async () => {
+  const room={chatRef:{avatar:'host.png',chatId:'room'},originChat:{avatar:'host.png',chatId:'original'}};
+  const context={
+    characterId:0,characters:[{avatar:'host.png'}],chat:'room',
+    getCurrentChatId(){return this.chat;},getRequestHeaders:()=>({}),
+    selectCharacterById:()=>assert.fail('Unexpected character switch'),
+    openCharacterChat:()=>assert.fail('Missing chats must not be created'),
+  };
+  let beforeList=()=>{};
+  let closed=0;
+  const adapter=createAdapter({
+    SillyTavern:{getContext:()=>context},
+    document:{getElementById(id){
+      assert.equal(id,'option_close_chat');
+      return {click(){closed++;context.chat=null;}};
+    }},
+    async fetch(){beforeList();return {ok:true,json:async()=>[]};},
+  });
+  assert.equal(await adapter.restoreHostOrigin(room,()=>true),true);
+  assert.equal(closed,1);
+  context.chat='room';
+  beforeList=()=>{context.chat='other';};
+  assert.equal(await adapter.restoreHostOrigin(room,()=>true),true);
+  assert.equal(closed,1);
+  assert.equal(context.chat,'other');
+});
+
 test('已有楼层只在正文、状态版本或本地楼层发生变化时重新写入',async()=>{
  const binding={binding:'0:bound'},chat=[];
  const context={characterId:0,getCurrentChatId:()=> 'bound',chat};

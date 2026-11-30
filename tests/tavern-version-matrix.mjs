@@ -18,6 +18,7 @@ const pass = 'miemie-compat-fixture42';
 const story = '发布前联机验收的共同正文。';
 const status = ['HOST_ONLY_RELEASE_COMPAT', 'GUEST_ONLY_RELEASE_COMPAT'];
 const reply = [story, ...status.map((text, i) => '<user' + i + '><status>' + text + '</status></user' + i + '>')].join('\n');
+const rerolled='使用房主的流式设置重 Roll。';
 const runId = Date.now();
 let signaling;
 let browser;
@@ -25,15 +26,23 @@ let browser;
 async function client(minor, host, tag, network) {
   const origin = 'http://127.0.0.1:' + ((host ? hostBase : guestBase) + minor);
   const page = await browser.newPage({viewport: {width: 1060, height: 910}, reducedMotion: 'reduce'});
-  let models = 0;
+  const requests = [];
   page.setDefaultTimeout(40000);
   try {
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
       if (url.origin === origin && url.pathname === '/api/backends/chat-completions/generate') {
-        models++;
+        const request=route.request().postDataJSON();
+        requests.push(request);
         if (!host) return route.fulfill({status: 400, json: {error: {message: 'Guest unexpectedly generated'}}});
-        return route.fulfill({json: {choices: [{message: {role: 'assistant', content: reply}, finish_reason: 'stop'}]}});
+        const content=requests.length===3?reply.replace(story,rerolled):reply;
+        if(request.stream){
+          const chunks=[content.slice(0,12),content.slice(12)].map(text=>({choices:[{index:0,delta:{content:text},finish_reason:null}]}));
+          chunks.push({choices:[{index:0,delta:{},finish_reason:'stop'}]});
+          const body=chunks.map(chunk=>'data: '+JSON.stringify(chunk)+'\n\n').join('')+'data: [DONE]\n\n';
+          return route.fulfill({contentType:'text/event-stream',body});
+        }
+        return route.fulfill({json: {choices: [{message: {role: 'assistant', content}, finish_reason: 'stop'}]}});
       }
       if (url.origin === origin || url.port === String(network.port) || ['data:', 'blob:'].includes(url.protocol)) return route.continue();
       return route.abort();
@@ -89,13 +98,20 @@ async function client(minor, host, tag, network) {
       await control('settings').waitFor();
     }
     await open();
+    if(host)await page.evaluate(async name=>{
+      const st=await import('/script.js');
+      const c=SillyTavern.getContext();
+      const index=c.characters.findIndex(card=>card.name===name);
+      if(index<0)throw Error('Host fixture card could not be found after script installation');
+      if(c.characterId!==index||!(c.getCurrentChatId?.()??c.chatId))await st.selectCharacterById(index);
+    }, 'Lobby QA '+tag);
     const options = main.locator('[data-detail="network"] summary');
     await options.click();
     await field('network').fill(JSON.stringify(network));
     await options.click();
     await main.locator('.mm-persona-picker summary').click();
     await control('select-persona:miemie-release-qa.png').click();
-    return {page, main, action, control, field, initialized, open, models: () => models};
+    return {page, main, action, control, field, initialized, open, requests};
   } catch (error) {
     await page.close();
     throw error;
@@ -152,6 +168,13 @@ async function pair(h, g, network) {
     }
     await Promise.all([enter(host).click(), enter(guest).click()]);
     stage = 'generate and distribute';
+    await host.page.evaluate(()=>{
+      const c=SillyTavern.getContext();
+      window.fixtureNativeStarts=0;
+      c.eventSource.on(c.eventTypes.GENERATION_STARTED,(type,_options,dry)=>{
+        if(type==='normal'&&!dry)window.fixtureNativeStarts++;
+      });
+    });
     for (const player of [host, guest]) {
       await player.main.waitFor({state: 'hidden'});
       const round = player.action.locator('.mm-inline-round');
@@ -159,19 +182,56 @@ async function pair(h, g, network) {
       await player.action.locator('[data-field="action"]').fill('调查车站');
       await player.action.locator('[data-act="action"]').click();
     }
-    const generate = host.action.locator('[data-act="generate"]');
-    if (await generate.isVisible()) await generate.click();
     await Promise.all([verifyFloor(host, 0), verifyFloor(guest, 1)]);
-    assert.equal(host.models(), 1);
-    assert.equal(guest.models(), 0);
+    assert.equal(host.requests.length, 1);
+    assert.equal(host.requests[0].stream,false);
+    assert.equal(guest.requests.length, 0);
+    assert.equal(await host.page.evaluate(()=>window.fixtureNativeStarts),1);
     stage = 'reload and reconnect';
     await guest.page.reload();
     await guest.initialized();
     await guest.open();
+    await guest.control('open:library').click();
     await guest.field('resumePassword').fill(pass);
     await guest.main.locator('[data-act^="resume-room:"]').click();
     await approveMap(guest);
     await verifyFloor(guest, 1);
+    stage = 'native history after reconnect';
+    await guest.control('close').click();
+    await host.page.evaluate(()=>{
+      const toggle=document.querySelector('#stream_toggle');
+      toggle.checked=true;
+      toggle.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    for(const player of [host,guest]){
+      const round=player.action.locator('.mm-inline-round');
+      if(!await round.evaluate(node=>node.open))await round.locator('> summary').click();
+      await player.action.locator('[data-field="action"]').fill('继续核对车站');
+      await player.action.locator('[data-act="action"]').click();
+    }
+    await guest.page.waitForFunction(()=>SillyTavern.getContext().chat.filter(row=>row.extra?.miemie_lobby_result).length===2);
+    assert.equal(host.requests.length,2);
+    assert.equal(host.requests[1].stream,true);
+    assert.equal(guest.requests.length,0);
+    assert.equal(await host.page.evaluate(()=>window.fixtureNativeStarts),2);
+    const history=JSON.stringify(host.requests[1].messages);
+    assert.ok(history.includes(status[1]),'the model must see the guest status from the previous round');
+    assert.doesNotMatch(history,/miemie-lobby-action:|MM[a-f\d]{32}REQUESTX/);
+    stage = 'reroll follows host streaming';
+    await host.action.locator('[data-act^="reroll:"]').click();
+    await host.page.locator('[data-confirm-accept]').click();
+    await guest.action.locator('[data-act="vote:yes"]').click();
+    for(const [player,seat] of [[host,0],[guest,1]]){
+      await player.page.waitForFunction(({rerolled,wanted,privateStatus})=>{
+        const floors=SillyTavern.getContext().chat.filter(row=>row.extra?.miemie_lobby_result);
+        return floors.length===2&&floors[1].mes.includes(rerolled)&&floors[1].mes.includes(wanted)
+          &&!floors[1].mes.includes(privateStatus);
+      },{rerolled,wanted:status[seat],privateStatus:status[1-seat]});
+    }
+    assert.equal(host.requests.length,3);
+    assert.equal(host.requests[2].stream,true);
+    assert.equal(guest.requests.length,0);
+    assert.ok(await host.page.evaluate(async()=>(await import('/scripts/openai.js')).oai_settings.stream_openai));
     console.log('PASS 1.' + h + '.0 -> 1.' + g + '.0');
   } catch (error) {
     console.error('FAIL 1.' + h + '.0 -> 1.' + g + '.0 · ' + stage + ' · ' + error.message);

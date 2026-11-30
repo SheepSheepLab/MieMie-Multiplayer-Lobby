@@ -8,7 +8,7 @@ export function httpStatus(error) {
     if(/^[45]\d{2}$/.test(String(value)))return Number(value);
   }
   const message=String(error?.error?.message??error?.message??error??'').trim();
-  const match=/^(?:(?:internal error:\s*)?(?:[a-z][a-z0-9 ._-]{0,60} endpoint failed with status|HTTP(?:\/\d(?:\.\d)?)?|error code:)\s*|(?:failed to generate chat completion[^\n]{0,120}?\bstatus\s+))([45]\d{2})\b/i.exec(message)
+  const match=/^(?:(?:internal error:\s*)?(?:[a-z][a-z0-9 ._-]{0,60} endpoint failed with status|got response status|HTTP(?:\/\d(?:\.\d)?)?|error code:)\s*|(?:failed to generate chat completion[^\n]{0,120}?\bstatus\s+))([45]\d{2})\b/i.exec(message)
     ??/^(408|504|524)\s+(?:timeout|a timeout occurred)$/i.exec(message);
   return match?Number(match[1]):null;
 }
@@ -53,6 +53,9 @@ export function classifyFailure(error,log,stage,reply) {
   }
   if(error?.name==='AbortError')return new GenerationError('请求中止','本次生成请求已中止。');
   if(error?.name==='TimeoutError')return new GenerationError('请求超时','本次生成请求超时。');
+  if(/^故事导演[：:]\s*缺少有效的本轮请求标记[，,]/.test(error?.message??error)){
+    return new GenerationError('故事导演未识别联机请求','故事导演未能识别本轮联机请求。行动已保留，房主可关闭故事导演后重试。');
+  }
   if(/^(?:failed to fetch|networkerror when attempting to fetch resource\.?|load failed)$/i.test(error?.message??error))
     return new GenerationError('网络请求失败','酒馆未能完成网络请求。请检查房主的模型连接。');
   return reported??new GenerationError('生成失败',error?.message || (typeof error==='string'&&error.trim()) || '本次生成失败，酒馆未提供具体原因。');

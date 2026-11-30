@@ -77,9 +77,9 @@ try {
   const scripts=host.control('open:scripts');
   const back=host.main.getByRole('button',{name:'返回房间'});
   const confirm=host.control('room-page-confirm');
-  const hostSheet=host.main.locator('.mm-room-sheet');
+  const hostSheet=host.main.locator(':scope > .mm-room-overlay > .mm-room-sheet');
   assert.equal(await visibility.locator('.mm-room-entry-summary').innerText(),'公开行动');
-  assert.match(await scripts.innerText(),/脚本同步.*0 个已启用/s);
+  assert.match(await scripts.innerText(),/同步中心.*房间资源与脚本同步/s);
   const [visibilityBox,scriptsBox]=await Promise.all([visibility.boundingBox(),scripts.boundingBox()]);
   assert.equal(visibilityBox.y,scriptsBox.y);
   assert.ok(visibilityBox.x+visibilityBox.width<=scriptsBox.x);
@@ -104,12 +104,13 @@ try {
   assert.ok(avatarTops.every(top=>top===avatarTops[0]),'all four avatar tops are aligned');
   if(process.env.MIEMIE_ROOM_SCREENSHOT)await host.main.screenshot({path:process.env.MIEMIE_ROOM_SCREENSHOT});
   await scripts.click();
-  await host.main.getByRole('heading',{name:'脚本同步',exact:true}).waitFor();
+  await host.main.getByRole('heading',{name:'同步中心',exact:true}).waitFor();
   await back.click();
   await hostSheet.waitFor({state:'hidden'});
   assert.equal(await checkSeats(),true);
   await visibility.click();
   await host.main.getByRole('heading',{name:'行动可见性',exact:true}).waitFor();
+  assert.equal(await host.page.locator('[data-lobby-tool="chat"]').isHidden(),true);
   await hostSheet.evaluate(node=>Promise.allSettled(node.getAnimations().map(a=>a.finished)));
   assert.equal(await hostSheet.locator('.mm-room-sheet-head button').count(),0);
   const modeGutters=await hostSheet.locator('.mm-room-page').evaluate(page=>{
@@ -123,6 +124,7 @@ try {
   assert.ok(modes[0].x+ modes[0].width<=modes[1].x&&modes[1].x+modes[1].width<=modes[2].x);
   await host.page.keyboard.press('Escape');
   await hostSheet.waitFor({state:'hidden'});
+  assert.equal(await host.page.locator('[data-lobby-tool="chat"]').isVisible(),true);
   assert.equal(await visibility.evaluate(node=>node===document.activeElement),true);
   assert.equal(await checkSeats(),true);
   await host.page.setViewportSize({width:1100,height:900});
@@ -194,7 +196,7 @@ try {
   if(process.env.MIEMIE_ROOM_MOTION==='1'){
     await personaSheet.evaluate(node=>Promise.allSettled(node.getAnimations().map(a=>a.finished)));
     await alice.page.keyboard.press('Escape');
-    assert.ok(await alice.main.locator('.mm-room-sheet').evaluate(node=>node.getAnimations().length>0));
+    assert.ok(await alice.main.locator(':scope > .mm-room-overlay > .mm-room-sheet').evaluate(node=>node.getAnimations().length>0));
     await waitHidden();
     await alice.control('room-persona').click();
   }
@@ -203,7 +205,7 @@ try {
   assert.equal(await nextIdentity.evaluate(node=>getComputedStyle(node).borderTopWidth),'0px');
   if(process.env.MIEMIE_ROOM_PERSONA_SCREENSHOT)await alice.main.screenshot({path:process.env.MIEMIE_ROOM_PERSONA_SCREENSHOT});
   assert.equal(await personaSheet.locator('.mm-room-sheet-head button').count(),0);
-  await alice.main.locator('.mm-room-scrim').click({position:{x:4,y:4}});
+  await alice.main.locator(':scope > .mm-room-overlay > .mm-room-scrim').click({position:{x:4,y:4}});
   await waitHidden();
   assert.equal(await alice.control('ready').innerText(),'取消准备');
   await alice.control('room-persona').click();
@@ -234,7 +236,8 @@ try {
 
   await winner.page.reload();
   await winner.open();
-  await winner.control('resume-guest').click();
+  await winner.control('open:library').click();
+  await winner.main.locator('[data-act^="resume-room:"]').click();
   await winner.page.locator('[data-seat="1"].mine').waitFor();
   await winner.control('ready').click();
   await host.main.locator('[data-start-countdown]').waitFor();

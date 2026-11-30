@@ -8,12 +8,16 @@ function bookContent(book) {
   return data;
 }
 
+export function includesChatFile(files,name){
+  if(!files||typeof files!=='object'||files.error)throw Error('暂时无法读取酒馆对话列表');
+  return Object.values(files).some(file=>file?.file_id===name||file?.file_name===name+'.jsonl');
+}
+
 // TT can return HTTP 500 for a file that does not exist. Query the native
 // per-character listing first; a failed read of a listed file must not overwrite it.
 export async function readListedChat(read,ref){
   const files=await read('/api/characters/chats',{avatar_url:ref.avatar_url,simple:true});
-  if(!files||typeof files!=='object'||files.error)throw Error('暂时无法读取酒馆对话列表');
-  if(!Object.values(files).some(file=>file?.file_id===ref.file_name||file?.file_name===ref.file_name+'.jsonl'))return [];
+  if(!includesChatFile(files,ref.file_name))return [];
   const chat=await read('/api/chats/get',ref);
   if(!Array.isArray(chat)||!chat.length)throw Error('已有同名对话，无法核验房间归属');
   return chat;
@@ -209,18 +213,24 @@ export function createTavernMapAdapter(host, context, helper) {
   }
   async function leaveRoomChat(roomId){
     const saved=await store.get('isolated:'+roomId);
-
-    const c=context();
-    if(saved?.previous && c?.chatMetadata?.miemie_room_id===roomId &&
-       c.characters.some(card=>card.avatar===saved.previous.avatar)){
-      await openRef(saved.previous,()=>context()?.chatMetadata?.miemie_room_id===roomId ||
-       context()?.characters[context().characterId]?.avatar===saved.previous.avatar);
+    const inRoom=()=>context()?.chatMetadata?.miemie_room_id===roomId;
+    if(!inRoom())return;
+    const previous=saved?.previous;
+    if(previous&&context().characters.some(card=>card.avatar===previous.avatar)){
+      const files=await readJson('/api/characters/chats',{avatar_url:previous.avatar,simple:true});
+      if(!inRoom())return;
+      if(includesChatFile(files,previous.chatId)){
+        await openRef(previous,()=>inRoom()||
+          context()?.characters[context().characterId]?.avatar===previous.avatar);
+        return;
+      }
     }
+    host.document?.getElementById('option_close_chat')?.click();
   }
   async function importPersonalMap(map){
-    const id=map.roomId, c=context(),names=new Map();
+    const id=map.roomId,c=context(),names=new Map();
     // Reuse byte-identical books; a personal edit always gets its own name.
-    for(const book of map.books){
+    for(const book of map.books??[]){
       const digest=await resourceHash(book.data);
       let name=book.name;
       if(helper.getWorldbookNames().includes(name)&&await resourceHash(bookContent(await readBook(name)))!==digest)
@@ -231,62 +241,52 @@ export function createTavernMapAdapter(host, context, helper) {
       }else if(await resourceHash(bookContent(await readBook(name)))!==digest)throw Error('世界书名称冲突 '+name);
       names.set(book.name,name);
     }
-    const version=(await resourceHash(map)).slice(0,12);
-    const prefix='MieMie-'+id+'-'+version;
-    const avatar=prefix+'.png';
-    const card=structuredClone(map.card);
-    card.data.extensions={...card.data.extensions,world:names.get(map.links.primary)??'',miemie_personal_import:version};
-    await c.getCharacters();
-    const existing=context().characters.find(ch=>ch.avatar===avatar);
-    if(existing&&existing.data?.extensions?.miemie_personal_import!==version)throw Error('同名个人角色卡已经存在');
-    if(!existing){
-      const form=new host.FormData();
-      form.set('file_type','json');form.set('preserved_name',avatar);
-      form.set('avatar',new host.Blob([JSON.stringify(card)],{type:'application/json'}),prefix+'.json');
-      const result=await (await request('/api/characters/import',form)).json();
-      if(result.file_name!==prefix&&result.file_name!==avatar)throw Error('未能确认个人卡的存储名称');
+    if(map.card){
+      const version=(await resourceHash([map.card,map.avatar,map.links,map.books])).slice(0,12);
+      const prefix='MieMie-'+id+'-'+version;
+      const avatar=prefix+'.png';
+      const card=structuredClone(map.card);
+      const primary=names.get(map.links?.primary)??null;
+      const additional=(map.links?.additional??[]).map(name=>names.get(name));
+      card.data.extensions={...card.data.extensions,world:primary??'',miemie_personal_import:version};
       await c.getCharacters();
-    }
-    if(map.avatar&&!existing){
-      const image=new host.FormData();
-      image.set('avatar_url',avatar);
-      image.set('avatar',new host.Blob([fromBase64(map.avatar)],{type:'image/png'}),avatar);
-      await request('/api/characters/edit-avatar',image);
-    }
-    const additional=map.links.additional.map(n=>names.get(n));
-    if(additional.length){
-      const original=context();
-      const previous={avatar:original.characters[original.characterId]?.avatar,chatId:original.getCurrentChatId()};
-      try{
-        const deadline=Date.now()+5000;
-        while(context().characters[context().characterId]?.avatar!==avatar){
-          const current=context(),index=current.characters.findIndex(ch=>ch.avatar===avatar);
-          if(index<0||Date.now()>deadline)throw Error('酒馆暂时无法切换到个人卡，请重试导入');
-          if(current.characters[current.characterId]?.avatar!==previous.avatar)throw Error('已切换到其他角色，导入已暂停');
-          await current.selectCharacterById(index,{switchMenu:false});
-          if(context().characters[context().characterId]?.avatar!==avatar)await new Promise(resolve=>setTimeout(resolve,100));
+      const existing=context().characters.find(ch=>ch.avatar===avatar);
+      if(existing&&existing.data?.extensions?.miemie_personal_import!==version)throw Error('同名个人角色卡已经存在');
+      if(!existing){
+        const form=new host.FormData();
+        form.set('file_type','json');form.set('preserved_name',avatar);
+        form.set('avatar',new host.Blob([JSON.stringify(card)],{type:'application/json'}),prefix+'.json');
+        const result=await (await request('/api/characters/import',form)).json();
+        if(result.file_name!==prefix&&result.file_name!==avatar)throw Error('未能确认个人卡的存储名称');
+        await c.getCharacters();
+      }
+      if(map.avatar&&!existing){
+        const image=new host.FormData();
+        image.set('avatar_url',avatar);
+        image.set('avatar',new host.Blob([fromBase64(map.avatar)],{type:'image/png'}),avatar);
+        await request('/api/characters/edit-avatar',image);
+      }
+      if(additional.length){
+        const current=context(),previous={avatar:current.characters[current.characterId]?.avatar,chatId:current.getCurrentChatId()};
+        const stillCurrent=()=>context().characters[context().characterId]?.avatar===previous.avatar;
+        try{
+          const index=context().characters.findIndex(entry=>entry.avatar===avatar);
+          if(index<0||!stillCurrent())throw Error('酒馆暂时无法切换到个人卡，请重试导入');
+          await context().selectCharacterById(index,{switchMenu:false});
+          const deadline=Date.now()+5000;
+          while(context().characters[context().characterId]?.avatar!==avatar && stillCurrent() && Date.now()<deadline)
+            await new Promise(resolve=>setTimeout(resolve,100));
+          if(context().characters[context().characterId]?.avatar!==avatar)throw Error('未能切换到个人卡，无法绑定附加世界书');
+          await helper.rebindCharWorldbooks('current',{primary,additional});
+        }finally{
+          if(previous.avatar&&previous.chatId&&context().characters[context().characterId]?.avatar===avatar)await openRef(previous,()=>true);
         }
-        await helper.rebindCharWorldbooks('current',{primary:names.get(map.links.primary)??null,additional});
-      }finally{
-        if(previous.avatar&&context().characters[context().characterId]?.avatar===avatar)await openRef(previous,()=>true);
       }
     }
     if(map.preset){
-      const name=map.preset.name+' · '+version;
+      const name=map.preset.name+' · '+(await resourceHash(map.preset.data)).slice(0,12);
       if(!helper.getPresetNames().includes(name)&&!await helper.createPreset(name,map.preset.data))throw Error('无法创建个人预设');
     }
-    const chatName='个人 · '+version;
-    const path={avatar_url:avatar,file_name:chatName};
-    const prior=await readListedChat(readJson,path);
-    if(!prior?.length){
-      const metadata={integrity:crypto.randomUUID(),world_info:names.get(map.links.chat)};
-      await request('/api/chats/save',{...path,ch_name:card.data.name,chat:[
-        {user_name:c.name1,character_name:card.data.name,chat_metadata:metadata},
-        {name:card.data.name,is_user:false,is_system:false,mes:map.opening??card.data.first_mes??'',send_date:new Date().toISOString()}]});
-    }
-    // Global entries remain independent copies. Do not silently execute imported scripts.
-    const globalNames=(map.links.global??[]).map(n=>names.get(n));
-    if(globalNames.length)await helper.rebindGlobalWorldbooks([...new Set([...helper.getGlobalWorldbookNames(),...globalNames])]);
     const settings=c.extensionSettings;
     if(map.globalRegexes?.length){
       settings.regex??=[];
@@ -298,13 +298,12 @@ export function createTavernMapAdapter(host, context, helper) {
       c.saveSettingsDebounced();
     }
     if(map.globalScripts?.length){
-      const tree=helper.getScriptTrees({type:'global'}),name='房间脚本 · '+version;
+      const tree=helper.getScriptTrees({type:'global'}),name='房间脚本 · '+(await resourceHash(map.globalScripts)).slice(0,12);
       if(!tree.some(item=>item.name===name)){
         const flatten=items=>items.flatMap(item=>item.scripts?flatten(item.scripts):[{...item,id:crypto.randomUUID(),enabled:false}]);
         helper.replaceScriptTrees([...tree,{type:'folder',enabled:false,id:crypto.randomUUID(),name,scripts:flatten(map.globalScripts)}],{type:'global'});
       }
     }
-    return card.data.name;
   }
   async function deleteRoomChats(roomId,ref){
     const refs=ownedRefs().filter(r=>r.roomId===roomId);
