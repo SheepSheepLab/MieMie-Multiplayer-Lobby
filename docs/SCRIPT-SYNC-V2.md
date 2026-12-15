@@ -60,3 +60,28 @@ function dispose() {
 房间成员可以收到作者明确提交的载荷。共享前由脚本决定哪些字段属于房间数据，并向使用者说明。比如同一个配置里有声音选项、接口地址和私钥时，脚本可只读取要共享的声音选项。第三方脚本的数据变化由作者的订阅触发。联机正文由大厅监听房主的酒馆楼层保存事件，已发布的正文被改写后，在来宾原楼层更新。
 
 0.9.x 的协作接口与独立的 [回合处理 API](ROUND-PROCESSOR-API.md) 沿用各自版本。新接入的数据同步使用 `apiVersion === 2`。
+
+## 按角色定向分发
+
+支持定向分发的 V2 候选版提供 `channel.to(target)`。继续使用 `channel.send` 和 `channel.watch` 时仍向全房共享。脚本可以在同一通道中分别发送队伍进度、角色物品和楼层附件。
+
+```js
+// 通道配对后，由房主把当前楼层的线索交给指定角色。
+async function shareClue(channel, messageId, file) {
+  if (!channel.supportsRecipients) throw new Error('当前房间尚未开启定向同步');
+  const player = channel.players.find(p => p.seat === 1);
+  if (!player) throw new Error('user1 暂无角色');
+  return channel.to(player.id).send(
+    {data: {title: '灯塔里的线索'}, files: [file]},
+    {key: 'clue', messageId},
+  );
+}
+```
+
+- `channel.players` 列出当前房间的角色，每项包含 `{id, name, seat, online}`。`channel.myId` 是本机当前角色的编号。`channel.onPlayersChange(callback)` 在配对后提供当前名单，名单变化时再次通知，返回取消订阅的函数。
+- `target` 可以是角色编号、席位名 `user0` 至 `user3`、房主别名 `host`，或由这些值组成的数组。例如 `channel.to(['user1', 'user2']).send({data})` 只发给两个角色，`channel.to('host').send({data})` 只交给房主。重复指定同一角色只投递一次。
+- `channel.to(target).watch(key, read, observe, options?)` 和普通监听用法相同。席位名在发送时换成房间内的角色编号。监听可以在入座前登记，等指定席位都有角色后开始读取，并在本房间内跟随首次确定的角色。选项 `role` 仍指定由哪一端发布。
+- 接收回调的 `recipients` 是本次定向分发的角色编号数组，全房共享时省略。明确选中自己时也能收到。不同接收范围的同名状态分别保存，调整数组顺序不会产生第二份状态。
+- 离线角色重连后可以补收仍有效的事件和各键的最新状态，包括文件。房主批准接管后，新玩家继承这个角色的同步数据。队伍聊天室单独处理，新玩家只能看到批准接管后发送的队聊消息。
+- `api.supportsRecipients` 表示本机大厅提供此接口，配对后用 `channel.supportsRecipients` 判断当前通道与房主是否支持。接收端也需支持定向分发才能取得对应数据。目标为空、失效或不支持定向发送时，不会改为全房广播。请勿用普通 `send` 作为定向发送失败时的替代。
+- 房主负责保存和转发。发送确认表示房主已经接收处理，不代表每位收件人都已下载。请只提交可以由房主和目标角色持有的数据，不要发送密钥、个人设置或私人通信。
