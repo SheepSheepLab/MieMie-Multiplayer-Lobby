@@ -64,11 +64,27 @@ test('保存第二间房后仍可恢复第一间，删除一间不影响另一�
  const {roomLibrary}=await import('../src/room-library.mjs');
  const values=new Map();
  const store={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
- const lib=roomLibrary(store);
+ const records=new Map();
+ let current;
+ const backend={
+  readHost:async id=>records.get(id),
+  readHostIndex:async()=>({current,rooms:[...records.values()].map(saved=>({...saved.state,role:'host'}))}),
+  async writeHost(id,expected,saved){
+   assert.equal(records.get(id)?.state.revision??null,expected);
+   if(saved){records.set(id,saved);current=id;}
+   else records.delete(id);
+   return this.readHostIndex();
+  }
+ };
+ const lib=roomLibrary(store,backend);
  const A={state:{id:'A',title:'同名',phase:'actions'}},B={state:{id:'B',title:'同名',phase:'lobby'}};
- lib.saveHost(A);lib.saveHost(B);lib.saveHost(A);
- assert.deepEqual(lib.host('B'),B);assert.deepEqual(lib.host('A'),A);assert.equal(lib.list().length,2);
- lib.remove('B');assert.deepEqual(lib.host('A'),A);assert.equal(lib.host('B'),null);
+ A.state.revision=0;B.state.revision=0;
+ await lib.saveHost(A,null);await lib.saveHost(B,null);
+ const restored=roomLibrary(store,backend);
+ await restored.load();
+ assert.deepEqual(await restored.host(),B);
+ assert.deepEqual(await restored.host('A'),A);assert.equal(restored.list().length,2);
+ await restored.remove('B',B);assert.deepEqual(await restored.host('A'),A);assert.equal(await restored.host('B'),null);
 });
 
 test('旧酒馆与 TT 只读取目录内的聊天，保留读取失败的同名文件',async()=>{

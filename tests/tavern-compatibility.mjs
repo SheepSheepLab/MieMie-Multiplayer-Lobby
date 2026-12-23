@@ -29,7 +29,7 @@ players[3].description += ' {{setvar::lobby_unsafe::yes}}';
 const reply = 'JOINT_STORY\n' + players.map(({seat}) =>
   '<user' + seat + '><status>PRIVATE_STATUS_' + seat + '</status></user' + seat + '>'
 ).join('\n');
-const names = players.map(p => p.name + '（user' + p.seat + '）').join('、');
+const names = players.map(p => p.name).join('、');
 
 async function checkTavern([origin, version, selectedEngine]) {
   const page = await browser.newPage({reducedMotion: 'reduce'});
@@ -114,6 +114,16 @@ async function checkTavern([origin, version, selectedEngine]) {
     await page.evaluate(() => window.__miemieMultiplayerLobbyV1.open());
     await page.getByRole('heading', {name: artifact.name}).waitFor();
     await page.addScriptTag({content: harness.outputFiles[0].text});
+    // Simulate the delayed prompt-manager preview landing after WI
+    // activation but before tokenization has read the live depth slots.
+    await page.evaluate(async () => {
+      const c = SillyTavern.getContext();
+      const {promptManager} = await import('/scripts/openai.js');
+      window.previewOwner = {manager: promptManager, run: promptManager.tryGenerate};
+      c.eventSource.once(c.eventTypes.WORLD_INFO_ACTIVATED, () => {
+        window.pendingPreview = promptManager.tryGenerate().then(() => true, () => false);
+      });
+    });
 
     const generate = () => page.evaluate(async players => {
       const snapshot = lobbyAdapter.capture();
@@ -126,6 +136,8 @@ async function checkTavern([origin, version, selectedEngine]) {
       });
     }, players);
     assert.equal(await generate(), reply);
+    assert.equal(await page.evaluate(() => window.pendingPreview), true);
+    assert.ok(await page.evaluate(() => previewOwner.manager.tryGenerate === previewOwner.run));
     assert.equal(requests.length, 1);
     const messages = requests[0].messages.map(m => m.content).join('\n');
     for (const source of ['CARD_USER', 'CARD_LEGACY', 'PRESET_USER', 'PRESET_LEGACY', 'WORLD_HIT']) {
@@ -137,6 +149,7 @@ async function checkTavern([origin, version, selectedEngine]) {
     for (const player of players) {
       assert.ok(messages.includes('<user' + player.seat + '>\n姓名：' + player.name + '\n' + player.description));
     }
+    assert.doesNotMatch(messages, /（user[0-3]）/);
     assert.match(messages, /ACTION_3 \{\{ user \}\} <USER> \{\{setvar::lobby_unsafe::yes\}\}/);
     assert.doesNotMatch(messages, /WORLD_FALSE_POSITIVE|HOST_ORIGINAL_PERSONA|MM[a-f0-9]{32}(?:L\d+|REQUEST)X/);
     assert.deepEqual(splitReply(reply, players).players.map(p => p.status),
@@ -149,6 +162,7 @@ async function checkTavern([origin, version, selectedEngine]) {
     assert.deepEqual(await readMacros(), [baseline, undefined]);
     rejectModel = true;
     await assert.rejects(generate);
+    assert.ok(await page.evaluate(() => previewOwner.manager.tryGenerate === previewOwner.run));
     assert.deepEqual(await readMacros(), [baseline, undefined]);
     console.log('PASS SillyTavern ' + version + ' · ' + (newEngine ? 'new' : 'legacy') +
       ' macros · packaged import, four-player card/preset/lore/Persona and provider failure cleanup');

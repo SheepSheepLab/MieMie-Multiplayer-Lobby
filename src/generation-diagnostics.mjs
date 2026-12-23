@@ -4,7 +4,6 @@ function tags(text) {
   const result=[];
   for(const match of text.matchAll(/<\/?(?:status_format|status|user\d{1,2})>/gi)){
     result.push(match[0]);
-    if(result.length===120)break;
   }
   return result;
 }
@@ -15,32 +14,53 @@ export function requestSummary(messages,section) {
     if(message.role!=='system'||typeof message.content!=='string')continue;
     const text=message.content;
     for(const match of text.matchAll(/<status_format>[\s\S]*?<\/status_format>/g)){
-      if(templates.length<12)templates.push(tags(match[0]));
+      templates.push(tags(match[0]));
     }
     if(!section)continue;
     const start=text.indexOf(section.heading);
     if(start<0)continue;
     const end=section.end?text.indexOf(section.end,start+section.heading.length):-1;
-    summary.push(...tags(text.slice(start,end<0?undefined:end)));
+    for(const tag of tags(text.slice(start,end<0?undefined:end)))summary.push(tag);
   }
-  return {模板标签:templates,咩咩格式条目:!!section,格式顺序标签:summary.slice(0,120)};
+  return {模板标签:templates,咩咩格式条目:!!section,格式顺序标签:summary};
 }
 
 export function replySummary(raw) {
   if(typeof raw!=='string')return {字符数:0,标签:[]};
   const complete=Array.from(raw.matchAll(/<user([0-3])>\s*<status>[\s\S]*?<\/status>\s*<\/user\1>/g),m=>'user'+m[1]);
   const blockedNotice=/blocked by (?:google|safety)|content[_ ]filter|因安全原因|被谷歌拦截|被安全策略拦截/i.test(raw);
-  return {字符数:raw.length,标签:tags(raw),完整席位:complete.slice(0,16),出现拦截提示字样:blockedNotice};
+  return {字符数:raw.length,标签:tags(raw),完整席位:complete,出现拦截提示字样:blockedNotice};
+}
+
+// TT pretty-prints provider requests. Compare the actual message bodies
+// locally, only on failure. Never select a neighboring call by time alone.
+function requestMatches(marker) {
+  if(typeof marker!=='function')return raw=>raw?.includes(marker);
+  const texts=marker().flatMap(m=>Array.isArray(m.content)?m.content.map(part=>part?.text):[m.content])
+    .filter(text=>typeof text==='string'&&text.trim()).map(text=>JSON.stringify(text).slice(1,-1));
+  return raw=>{
+    if(typeof raw!=='string'||!texts.length)return false;
+    let offset=0;
+    for(const text of texts){
+      const start=raw.indexOf(text,offset);
+      if(start<0)return false;
+      offset=start+text.length;
+    }
+    return true;
+  };
 }
 
 export async function ttSummary(api, marker, start, end) {
   if(!api || !marker)return '无可用日志接口';
   try{
-    const entries=await api.index({limit:12});
+    const matches=requestMatches(marker);
+    let keep;
+    try{keep=await api.getKeep?.();}catch{/* Older TT builds may expose only the index. */}
+    const entries=await api.index(Number.isInteger(keep)&&keep>0?{limit:keep}:{});
     for(const entry of entries.slice().reverse()){
       if(entry.timestampMs<start || entry.timestampMs>end)continue;
       const log=await api.getRaw(entry.id);
-      if(!log.requestRaw?.includes(marker))continue;
+      if(!matches(log.requestRaw))continue;
       const preview=entry.ok?null:await api.getPreview(entry.id);
       let body;
       try{body=JSON.parse(log.responseRaw);}catch{/* Empty or non-JSON response. */}
@@ -56,11 +76,22 @@ export async function ttSummary(api, marker, start, end) {
   }catch{return '日志不可读取';}
 }
 
+// Custom aliases may contain private names or credentials. Keep only public families and versions.
+export function modelFamily(model) {
+  if(typeof model!=='string')return '其他或未知';
+  return /gemini/i.test(model)?'Gemini':/claude/i.test(model)?'Claude':/gpt/i.test(model)?'GPT':'其他或未知';
+}
+
+export function presetVersion(name) {
+  return typeof name==='string'?name.match(/咩咩预设\s*[-·]?\s*(?:ver\s*)?(\d{1,3}\.\d{1,3}\.\d{1,3})/i)?.[1]??null:null;
+}
+
 export function environmentSummary(host,model,presetName) {
-  const version=(host.document?.querySelector('#tauritavern_version_number')?.textContent??'').trim();
-  const tavernVersion=host.document?.querySelector('#version_display')?.textContent?.match(/\b(\d{1,3}\.\d{1,3}\.\d{1,3})\b/)?.[1];
-  const presetVersion=typeof presetName==='string'?presetName.match(/咩咩预设\s*[-·]?\s*(?:ver\s*)?(\d{1,3}\.\d{1,3}\.\d{1,3})/i)?.[1]:null;
-  // Custom model aliases can contain names or credentials. Keep only public model families.
-  return {酒馆界面版本:tavernVersion??null,预设名中的版本:presetVersion??null,客户端:host.__TAURITAVERN__?'TT':'酒馆',TT版本:/^v?\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(version)?version:null,
-    模型系列:/gemini/i.test(model)?'Gemini':/claude/i.test(model)?'Claude':/gpt/i.test(model)?'GPT':'其他或未知'};
+  let version='',tavernVersion;
+  try{
+    version=(host.document?.querySelector?.('#tauritavern_version_number')?.textContent??'').trim();
+    tavernVersion=host.document?.querySelector?.('#version_display')?.textContent?.match(/\b(\d{1,3}\.\d{1,3}\.\d{1,3})\b/)?.[1];
+  }catch{/* A missing version label must not affect the request or its original error. */}
+  return {酒馆界面版本:tavernVersion??null,预设名中的版本:presetVersion(presetName),客户端:host.__TAURITAVERN__?'TT':'酒馆',TT版本:/^v?\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(version)?version:null,
+    模型系列:modelFamily(model)};
 }

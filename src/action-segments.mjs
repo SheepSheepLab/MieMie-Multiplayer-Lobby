@@ -8,39 +8,40 @@ export function parseActionSegments(content) {
   return parts.flatMap((text, index) => text ? [{text, hidden:index % 2 === 1}] : []);
 }
 
-const characterCount=text=>graphemes?Array.from(graphemes.segment(text)).length:Array.from(text).length;
+function characterCount(text){
+  let count=0;
+  for (const _ of graphemes?graphemes.segment(text):text)count++;
+  return count;
+}
 const encoder = new TextEncoder();
 const encodePart = text => ({hidden:true,encoded:toBase64(encoder.encode(text)),length:characterCount(text)});
 
 export const privateActionMode = mode => mode==='hidden'||mode==='mixed';
 
 export function prepareActionSegments(content, mode) {
-  if (typeof content!=='string'||!content.trim()||content.length>12000) throw Error('行动为空或过长');
+  if (typeof content!=='string'||!content.trim()) throw Error('行动为空或无效');
   const draft=content.trim();
   if (mode==='hidden') return [encodePart(draft)];
   const parts=parseActionSegments(draft);
-  if (!parts.some(part=>part.text.trim())) throw Error('行动为空或过长');
+  if (!parts.some(part=>part.text.trim())) throw Error('行动为空或无效');
   return parts.map(part=>part.hidden ? encodePart(part.text) : part);
 }
 
 export function validateActionSegments(parts, mode) {
-  if (!Array.isArray(parts) || !parts.length || parts.length>12000) throw Error('混合行动段落无效');
+  if (!Array.isArray(parts) || !parts.length) throw Error('混合行动段落无效');
   if (mode==='hidden'&&(parts.length!==1||parts[0]?.hidden!==true))throw Error('暗行动必须整段编码');
-  let size=0;
   const validated=parts.map(part=>{
     if (part?.hidden===true) {
       const {encoded,length}=part;
-      if (typeof encoded!=='string'||encoded.length>48000||encoded.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)
-        || !Number.isSafeInteger(length)||length<1||length>12000||length>encoded.length*3/4||part.text!==undefined)
+      if (typeof encoded!=='string'||encoded.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)
+        || !Number.isSafeInteger(length)||length<1||length>encoded.length*3/4||part.text!==undefined)
         throw Error('隐藏段落必须由提交端编码');
-      size+=encoded.length;
       return {hidden:true,encoded,length};
     }
-    if (typeof part?.text!=='string'||!part.text.length||part.text.length>12000||typeof part.hidden!=='boolean')throw Error('混合行动段落无效');
-    size+=part.text.length;
+    if (typeof part?.text!=='string'||!part.text.length||typeof part.hidden!=='boolean')throw Error('混合行动段落无效');
     return {text:part.text,hidden:part.hidden};
   });
-  if (size>48000||!validated.some(part=>part.encoded||part.text.trim()))throw Error('行动为空或过长');
+  if (!validated.some(part=>part.encoded||part.text.trim()))throw Error('行动为空或无效');
   return validated;
 }
 

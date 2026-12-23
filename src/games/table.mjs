@@ -269,7 +269,9 @@ export function refreshGameTable(room, players, now, restoring = false) {
     }
     paused=table.seats.some((place,index)=>place.offlineSince!==null&&!done(table,index));
     if(table.phase==='playing'&&chessGames.has(table.game)) {
-      gameDeadline=refreshChessClock(table,players,now,paused,restoring);
+      // ICE can recover without closing a room connection. Freeze time during the interruption.
+      const connectionInterrupted=table.seats.some(place=>findPlayer(players,place)?.chessConnectionInterrupted);
+      gameDeadline=refreshChessClock(table,players,now,paused||connectionInterrupted,restoring);
     }
     if(table.phase==='playing'&&game.tick) {
       gameDeadline=game.tick(table.match,now,paused);
@@ -423,7 +425,7 @@ export function changeGameTable(room, players, actorId, request, now=Date.now())
       if (!playing || seatIndex < 0 || !['xiangqi','jieqi'].includes(table.game)) throw Error('当前不能提和');
       if (table.game==='jieqi'&&(table.match.ply<14||table.match.turn!==(seatIndex===0?'r':'b')))
         throw Error('揭棋满七回合后，轮到自己才能提和');
-      if (table.seats.some(place => place.offlineSince !== null)) throw Error('请等棋友重新连接');
+      if (table.chessClock?.freeUntil===null||table.seats.some(place => place.offlineSince !== null)) throw Error('请等棋友重新连接');
       if (table.match.drawOffer === (seatIndex === 0 ? 'b' : 'r')) {
         finish(table, {winners: [], losers: [], reason: 'agreed'}, players);
       } else if (table.match.drawOffer === null) {
@@ -450,7 +452,7 @@ export function gameTableView(room, players, viewerId) {
     if (!place) return null;
     const player = findPlayer(players, place);
     return {
-      id: place.id, name: player?.name ?? '已离开', online: !!player?.online,
+      id: place.id, name: player?.name ?? '已离开', online: !!player?.online&&!player.chessConnectionInterrupted,
       ready: place.ready, offlineUntil: place.offlineSince === null ? null : place.offlineSince + disconnectGraceMs,
     };
   };
@@ -469,7 +471,7 @@ export function gameTableView(room, players, viewerId) {
     id: table.id, revision: table.revision,
     turnDeadline:table.phase==='playing'?(mahjongGames.has(table.game)?table.mahjongClock?.until:table.clock?.until):null,
     ...(table.phase==='playing'&&table.chessClock?{chessClock:table.chessClock}:{}),
-    game: table.game, arena: table.arena, phase: table.phase, round: table.round, settings:table.settings,
+    game: table.game, arena: table.arena, aiFill:table.aiFill===true, phase: table.phase, round: table.round, settings:table.settings,
     seats: table.seats.map(showPlace), spectators:spectators.map(showPlace), participants: table.participants,
     waiting:mySeat<0&&!!viewer?.online&&!spectators.some(place=>owns(place,viewer)),
     withdrawn:table.withdrawn??[],

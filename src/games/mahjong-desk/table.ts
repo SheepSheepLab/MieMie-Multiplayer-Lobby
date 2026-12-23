@@ -1,4 +1,6 @@
 import styles from './table.css';
+import tableOverlayStyles from '../table-overlays.css';
+import { tableRulesMarkup } from '../table-overlays';
 import { directions, setTileArt, sideways, type Direction } from './tile-art';
 import { tileSuit } from '../mahjong-shapes.mjs';
 import { createSound, type Cue } from '../card-desk/sound';
@@ -13,6 +15,7 @@ export type TableOptions = {
   onAction(action: MahjongAction): void | Promise<void>;
   onRoundAction(action: RoundAction, control: HTMLElement): void | Promise<void>;
   sound?: boolean;
+  externalRules?: boolean;
   audioContext: () => AudioContext | undefined;
   onAudioStatus: (status: string, failed: boolean) => void;
 };
@@ -23,6 +26,10 @@ const fit = (min: number, value: number, max: number) => Math.min(max, Math.max(
 const button = (label: string, name: string, active = true, tone = '') =>
   `<button type="button" class="command ${tone}" data-cmd="${name}" ${active ? '' : 'disabled'}>${label}</button>`;
 
+function compassSeat(match: MahjongView) {
+  return match.pending?.source ?? match.turn;
+}
+
 function availableTile(match: MahjongView, index: number, selected: number[], reach: boolean) {
   const tile = match.hand[index];
   if (match.stage === 'exchange') return match.options.some(option => option.kind === 'exchange')
@@ -31,9 +38,16 @@ function availableTile(match: MahjongView, index: number, selected: number[], re
   return match.options.some(option => option.kind === (reach ? 'riichi' : 'discard') && option.tiles?.includes(tile));
 }
 
-type RiverLine = { depth: number; start: number; count: number };
+type RiverLine = { depth: number; start: number; count: number; origin?: number };
 
-function fitCourt(arena: HTMLElement, handUnit: number, game: GameId) {
+type RiverBank = {
+  front: boolean; backwards: boolean; pitch: number; axis: number; half: number;
+  cross: number; inset: number; depthPitch: number; fullDepth: number; lines: RiverLine[];
+};
+type RiverFit = { core: number; banks: RiverBank[]; fits: boolean };
+type RiverCache = { previous?: { key: string; unit: number; center: number; layout: RiverFit } };
+
+function fitCourt(arena: HTMLElement, handUnit: number, game: GameId, phoneLandscape: boolean, cache: RiverCache) {
   const width = arena.clientWidth, height = arena.clientHeight;
   if (!width || !height) return;
   const courtLeft = arena.getBoundingClientRect().left;
@@ -44,7 +58,7 @@ function fitCourt(arena: HTMLElement, handUnit: number, game: GameId) {
   const shallow = height < 275 && width > height * 1.6;
   const top = shallow ? 37 : small ? 62 : 81;
   const bottom = height - (shallow ? 6 : small ? 40 : 49);
-  const center = (top + bottom) / 2;
+  const initialCenter = (top + bottom) / 2;
   const eastTailTop = tightCorners ? top : Math.max(top, height * (shallow ? .16 : .19) + (small ? 34 : 42));
   const rackTop = Math.max(height * (shallow ? .31 : .23), eastTailTop);
   const rackBottom = height - (shallow ? 18 : 32);
@@ -61,64 +75,176 @@ function fitCourt(arena: HTMLElement, handUnit: number, game: GameId) {
   const flankReachExtra = .40;
   const target = Math.floor(handUnit * (small ? .97 : .88) * 4) / 4;
 
-  const plan = (unit: number, extendFront: boolean) => {
-    const core = shallow ? fit(30, unit * 3.3, 64) : fit(32, unit * 4.35, 106);
-    const frontPitch = .91 * unit;
-    const sidePitch = flankPitch * unit;
-    const sidewaysFront = (80 / 53 - 1) * unit;
-    const sidewaysFlank = flankReachExtra * unit;
-    const frontHalf = (5 * frontPitch + unit + sidewaysFront) / 2;
-    const sideHalf = (5 * sidePitch + unit + sidewaysFlank) / 2;
-    const frontInset = Math.max(core / 2 + unit * .07, extendFront ? sideHalf - unit * .94 + 1 : 0);
-    const flankInset = Math.max(core / 2 + unit * .18, frontHalf + unit * .03);
+  const turnLine = phoneLandscape ? arena.nextElementSibling?.querySelector<HTMLElement>('.turn-line') : null;
+  // Both offsets are local to the table; a parent window's transition cannot
+  // resize a river. Timer text changes never enter this code path.
+  const floor = turnLine ? turnLine.offsetTop - arena.offsetTop - 2 : bottom;
+  const outerFloor = turnLine ? floor + turnLine.offsetHeight + 5 : bottom;
+  if (turnLine) arena.style.setProperty('--river-extension', `${Math.max(0, outerFloor - height)}px`);
+  else arena.style.removeProperty('--river-extension');
+  const key = [game, width, height, target, floor, outerFloor].join('/');
+  const solve = () => {
+    let center = initialCenter;
+    const plan = (unit: number, extendFront: boolean): RiverFit => {
+      const core = shallow ? fit(30, unit * 3.3, 64) : fit(32, unit * 4.35, 106);
+      const frontPitch = .91 * unit;
+      const sidePitch = flankPitch * unit;
+      const sidewaysFront = (80 / 53 - 1) * unit;
+      const sidewaysFlank = flankReachExtra * unit;
+      const frontHalf = (5 * frontPitch + unit + sidewaysFront) / 2;
+      const sideHalf = (5 * sidePitch + unit + sidewaysFlank) / 2;
+      const frontInset = Math.max(core / 2 + unit * .07, extendFront ? sideHalf - unit * .94 + 1 : 0);
+      const flankInset = Math.max(core / 2 + unit * .18, frontHalf + unit * .03);
 
-    const banks = directions.map(side => {
-      const front = side === 'south' || side === 'north';
-      const backwards = side === 'north' || side === 'east';
-      const pitch = front ? frontPitch : sidePitch;
-      const axis = front ? width / 2 : center;
-      const half = front ? frontHalf : sideHalf;
-      const cross = front ? center : width / 2;
-      const inset = front ? frontInset : flankInset;
-      const fullDepth = unit * (side === 'south' ? 80 / 60 : front ? 67 / 50 : 80 / 53);
-      // The sprites include bevels and padding. Only that part overlaps the next tile.
-      const depthPitch = unit * (side === 'south' ? 1.03 : front ? .94 : 1.33);
-      const depthRoom = front ? Math.min(center - top, bottom - center) - inset : width / 2 - inset - sideInset;
-      const depthCount = fit(0, 1 + Math.floor((depthRoom - fullDepth) / depthPitch), reserve / perLine);
-      // The right river grows towards its player badge. Wrap its extension before reaching it.
-      const alongRoom = half + (front ? width / 2 - sideInset : backwards ? center - eastTailTop : bottom - center);
-      const extend = front === extendFront;
-      const extra = front ? sidewaysFront : sidewaysFlank;
-      const longest = extend ? Math.max(perLine, 1 + Math.floor((alongRoom - unit - extra) / pitch)) : perLine;
-      const spread = shallow && front && extendFront;
-      const lines: RiverLine[] = Array.from({ length: depthCount }, (_, depth) => {
-        if (spread && depth > 0) return { depth, start: 0, count: Math.min(longest, reserve - perLine) };
-        return { depth, start: 0, count: depth >= 2 && game === 'riichi' ? longest : perLine };
-      });
-      const room = lines.reduce((count, line) => count + line.count, 0);
-      if (!spread && room < reserve && longest > perLine) {
-        // On a small court the end of an outer row can hold the last few discards of a long hand.
-        for (const line of [...lines].reverse()) {
-          if (line.depth > 0 && line.count < longest) lines.push({ depth: line.depth, start: line.count, count: longest - line.count });
+      const banks = directions.map(side => {
+        const front = side === 'south' || side === 'north';
+        const backwards = side === 'north' || side === 'east';
+        const pitch = front ? frontPitch : sidePitch;
+        const axis = front ? width / 2 : center;
+        const half = front ? frontHalf : sideHalf;
+        const cross = front ? center : width / 2;
+        const inset = front ? frontInset : flankInset;
+        const fullDepth = unit * (side === 'south' ? 80 / 60 : front ? 67 / 50 : 80 / 53);
+        // The sprites include bevels and padding. Only that part overlaps the next tile.
+        const depthPitch = unit * (side === 'south' ? 1.03 : front ? .94 : 1.33);
+        const depthRoom = front ? Math.min(center - top, bottom - center) - inset : width / 2 - inset - sideInset;
+        const depthCount = fit(0, 1 + Math.floor((depthRoom - fullDepth) / depthPitch), reserve / perLine);
+        // The right river grows towards its player badge. Wrap its extension before reaching it.
+        const alongRoom = half + (front ? width / 2 - sideInset : backwards ? center - eastTailTop : bottom - center);
+        const extend = front === extendFront;
+        const extra = front ? sidewaysFront : sidewaysFlank;
+        const longest = extend ? Math.max(perLine, 1 + Math.floor((alongRoom - unit - extra) / pitch)) : perLine;
+        const spread = shallow && front && extendFront;
+        const lines: RiverLine[] = Array.from({ length: depthCount }, (_, depth) => {
+          if (spread && depth > 0) return { depth, start: 0, count: Math.min(longest, reserve - perLine) };
+          return { depth, start: 0, count: depth >= 2 && game === 'riichi' ? longest : perLine };
+        });
+        const room = lines.reduce((count, line) => count + line.count, 0);
+        if (!spread && room < reserve && longest > perLine) {
+          // On a small court the end of an outer row can hold the last few discards of a long hand.
+          for (const line of [...lines].reverse()) {
+            if (line.depth > 0 && line.count < longest) lines.push({ depth: line.depth, start: line.count, count: longest - line.count });
+          }
         }
-      }
-      return { front, backwards, pitch, axis, half, cross, inset, depthPitch, fullDepth, lines };
-    });
-    return { core, banks, fits: banks.every(bank => bank.lines.reduce((count, line) => count + line.count, 0) >= reserve) };
-  };
+        return { front, backwards, pitch, axis, half, cross, inset, depthPitch, fullDepth, lines };
+      });
+      return { core, banks, fits: banks.every(bank => bank.lines.reduce((count, line) => count + line.count, 0) >= reserve) };
+    };
 
-  // Fit the whole hand of discards once, so drawing and claiming cannot move existing tiles.
-  const preferFront = width > height * 1.15;
-  let unit = target;
-  let layout = plan(unit, preferFront);
-  while (!layout.fits && unit > 5) {
-    if (!shallow) {
-      const alternate = plan(unit, !preferFront);
-      if (alternate.fits) { layout = alternate; break; }
+    // Fit the whole hand of discards once, so drawing and claiming cannot move existing tiles.
+    const preferFront = width > height * 1.15;
+    let unit = target;
+    let layout = plan(unit, preferFront);
+    while (!layout.fits && unit > 5) {
+      if (!shallow) {
+        const alternate = plan(unit, !preferFront);
+        if (alternate.fits) { layout = alternate; break; }
+      }
+      unit -= .25;
+      layout = plan(unit, preferFront);
     }
-    unit -= .25;
-    layout = plan(unit, preferFront);
-  }
+
+    // Phone tables have room beside the center. Reserve all four full rivers at the
+    // final scale before dealing, including the extra width of a riichi declaration.
+    if (turnLine) {
+      const baseline = unit;
+      const originalDial = layout.core;
+      const mid = (top + floor) / 2;
+      const phonePlan = (size: number, mid: number) => {
+        const dial = originalDial * size / baseline;
+        const banks = layout.banks.map(bank => ({ ...bank, lines: [] as RiverLine[] }));
+        const occupied: { left: number; right: number; near: number; north: boolean }[] = [];
+        for (const side of ['north', 'south'] as const) {
+          const bank = banks[directions.indexOf(side)], north = side === 'north';
+          const pitch = .91 * size, reachWidth = size * 80 / 53;
+          const depth = size * (north ? 67 / 50 : 80 / 60);
+          const step = size * (north ? .94 : 1.03), inset = dial / 2 + 1;
+          const half = ((perLine - 1) * pitch + reachWidth) / 2;
+          const origin = width / 2 + (north ? half : -half);
+          Object.assign(bank,{ pitch, cross:mid, inset, depthPitch:step, fullDepth:depth });
+          type Segment = { near: number; left: number; line: RiverLine };
+          const middle: Segment[] = [], wings: Segment[] = [];
+          // Fill the six conventional slots in each available row first. Long
+          // hands fan out into the side wings, clear of the far wall and clock.
+          for (let row = 0; row < reserve / perLine; row++) {
+            const near = mid + (north ? -1 : 1) * (inset + row * step);
+            const far = near + (north ? -depth : depth);
+            if (north ? far < top : far > outerFloor) break;
+            const clearCenter = north || far <= floor;
+            const centerHalf = width * .25;
+            const outsideRack = north ? near < rackTop : near > rackBottom;
+            const edge = outsideRack ? sideEdge + 2 : sideInset;
+            const limit = Math.ceil(width / pitch);
+            const slots: Segment[] = [];
+            for (let k = -limit; k <= limit; k++) {
+              const left = north ? origin - k * pitch - reachWidth : origin + k * pitch;
+              if (left < edge || left + reachWidth > width - edge) continue;
+              if (!clearCenter && left < width / 2 + centerHalf && left + reachWidth > width / 2 - centerHalf) continue;
+              slots.push({ near, left, line:{ depth:row, start:k, count:1, origin } });
+            }
+            middle.push(...slots.filter(slot => slot.line.start >= 0 && slot.line.start < perLine));
+            // Outer rows use the horizontal surplus first, leaving more space
+            // for the vertical players alongside the center.
+            wings.unshift(...slots.filter(slot => slot.line.start >= perLine), ...slots.filter(slot => slot.line.start < 0).reverse());
+          }
+          const available = [...middle,...wings].slice(0,reserve);
+          if (available.length < reserve) return null;
+          for (const slot of available) {
+            const previous = bank.lines.at(-1);
+            if (previous && previous.depth === slot.line.depth && previous.start + previous.count === slot.line.start) previous.count++;
+            else bank.lines.push(slot.line);
+            occupied.push({ left:slot.left, right:slot.left+reachWidth, near:slot.near, north });
+          }
+        }
+        for (const side of ['east', 'west'] as const) {
+          const bank = banks[directions.indexOf(side)], east = side === 'east';
+          const pitch = size * flankPitch, depth = size * 80 / 53;
+          const step = size * 1.33, inset = dial / 2 + size * .18;
+          Object.assign(bank,{ pitch, cross:width / 2, inset, depthPitch:step, fullDepth:depth });
+          const tails: RiverLine[] = [];
+          let capacity = 0;
+          for (let col = 0; ; col++) {
+            const left = east ? width / 2 + inset + col * step : width / 2 - inset - col * step - depth;
+            const right = left + depth;
+            if (left < sideInset || right > width - sideInset) break;
+            let lower = floor, upper = top;
+            if (left >= width * .75 || right <= width * .25) lower = outerFloor;
+            for (const row of occupied) {
+              if (left >= row.right + 1 || right <= row.left - 1) continue;
+              if (row.north) upper = Math.max(upper, row.near + 1);
+              else lower = Math.min(lower, row.near - 1);
+            }
+            const reachHeight = size * (1 + flankReachExtra);
+            const count = 1 + Math.floor((lower - upper - reachHeight) / pitch);
+            if (count < 1) continue;
+            const span = (count - 1) * pitch + reachHeight;
+            const first = Math.min(perLine, count);
+            const start = fit(upper, mid - ((first - 1) * pitch + reachHeight) / 2, lower - span);
+            const end = fit(upper + span, mid + ((first - 1) * pitch + reachHeight) / 2, lower);
+            const line = { depth:col, start:0, count:first, origin:east ? end : start };
+            bank.lines.push(line);
+            if (count > first) tails.push({ ...line, start:first, count:count - first });
+            capacity += count;
+            if (bank.lines.reduce((sum,line) => sum + line.count, 0) >= reserve) break;
+          }
+          if (capacity < reserve) return null;
+          bank.lines.push(...tails);
+        }
+        return {core:dial, banks, fits:true};
+      };
+      // Keep native sprite proportions even on very short split-screen viewports.
+      for (let size = baseline * 1.5; size > baseline; size -= .25) {
+        for (const offset of [0, 3, -3, 6, -6, 9, -9]) {
+          const candidate = phonePlan(size, mid + offset);
+          if (candidate) { unit = size; center = mid + offset; layout = candidate; break; }
+        }
+        if (unit > baseline) break;
+      }
+    }
+    return { key, center, unit, layout };
+  };
+  if (cache.previous?.key !== key) cache.previous = solve();
+  const { center, unit, layout } = cache.previous;
 
   const rackWidth = fit(12, width * (small ? .052 : .029), 28);
   const rackPitch = shallow ? .34 : .43;
@@ -168,7 +294,8 @@ function fitCourt(arena: HTMLElement, handUnit: number, game: GameId) {
         const extra = sideways ? unit * ((front ? 80 / 53 : tile.dataset.face === 'south' ? 80 / 60 : 67 / 50) - 1) : 0;
         const occupied = sidewaysRoom.get(line.depth) ?? 0;
         const step = (line.start + offset) * pitch + occupied;
-        const along = backwards ? axis + half - step - unit - extra : axis - half + step;
+        const origin = line.origin ?? (backwards ? axis + half : axis - half);
+        const along = backwards ? origin - step - unit - extra : origin + step;
         const depth = inset + line.depth * depthPitch;
         const away = nearEdge ? cross - depth - (sideways ? unit : fullDepth) : cross + depth;
         const y = front ? away : along;
@@ -192,7 +319,7 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
   const browser = doc.defaultView!;
   const root = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
   const sheet = doc.createElement('style');
-  sheet.textContent = styles;
+  sheet.textContent = styles + tableOverlayStyles;
   const board = doc.createElement('section');
   board.className = 'mahjong';
   setTileArt(board);
@@ -204,7 +331,7 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
   const layer = doc.createElement('div');
   layer.className = 'motion-layer';
   const modal = doc.createElement('div');
-  modal.className = 'modal-layer';
+  modal.className = 'mm-table-rules-overlay';
   modal.hidden = true;
   board.append(art, body, layer, modal);
   root.replaceChildren(sheet, board);
@@ -222,6 +349,7 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
   let input: { id: number; index: number; x: number; y: number; box: DOMRect; ghost?: Element;
     exchange?: { before: number[]; row: {index: number; x: number}[]; endpoint: number } } | null = null;
   let suppressClick = false;
+  let rulesTrigger: HTMLElement | null = null;
   let finishedKey = '';
   let recentAction = false;
   let dropOrigin: DOMRect | undefined;
@@ -241,6 +369,8 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
   const resize = new browser.ResizeObserver(() => size());
   resize.observe(host);
 
+  const riverCache: RiverCache = {};
+
   function size() {
     const width = board.clientWidth, height = board.clientHeight;
     board.toggleAttribute('data-compact', width < 520);
@@ -252,7 +382,10 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
     board.toggleAttribute('data-low', height < 355);
     board.toggleAttribute('data-wide-low', height < 355 && width > height * 1.65);
     const arena = body.querySelector<HTMLElement>('.court');
-    if (arena && state) fitCourt(arena, handUnit, state.game);
+    const phoneLandscape = !!options.externalRules && width > height * 1.38 && height < 455 && width < 1024 && !board.hasAttribute('data-results');
+    board.toggleAttribute('data-phone-landscape', phoneLandscape);
+    if (arena && state) fitCourt(arena, handUnit, state.game, phoneLandscape, riverCache);
+
   }
 
   function active() { return !!state?.canAct && state.phase === 'playing' && !busy; }
@@ -365,14 +498,14 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
     board.dataset.game = snapshot.game;
     board.setAttribute('aria-label', `${gameNames[snapshot.game]}牌桌`);
     board.toggleAttribute('data-results', !!scored);
-    const indicators = match?.family === 'riichi'
+    const indicators = !options.externalRules && match?.family === 'riichi'
       ? `<div class="dora" aria-label="宝牌指示牌"><span>宝牌</span><div>${match.indicators.map(tile => tileFace(tile)).join('')}${tileFace(null).repeat(Math.max(0, 5 - match.indicators.length))}</div></div>` : '';
     const direction = match?.family === 'sichuan' && match.direction ? rounds[match.direction - 1] : '';
     body.innerHTML = `<header class="table-header">
       <div class="table-title"><span class="game-seal" aria-hidden="true">${snapshot.game === 'sichuan' ? '川' : '東'}</span>
         <div><h2>${gameNames[snapshot.game]}</h2><span>${snapshot.game === 'sichuan' ? '血战到底' : '立直 · 东风场'}</span></div></div>
       ${indicators}
-      <div class="table-tools">${button('规则', 'rules')}<slot name="table-menu"></slot></div>
+      ${options.externalRules ? '' : '<div class="table-tools"><button type="button" class="command" data-cmd="rules" aria-haspopup="dialog" aria-controls="mahjong-rules" aria-expanded="false">规则</button><slot name="table-menu"></slot></div>'}
     </header>
     ${match ? `<div class="court">
       <div class="inlay" aria-hidden="true"></div>
@@ -386,7 +519,7 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
         return player(snapshot, seat) + edge;
       }).join('')}
       <div class="compass">
-        ${seats.map(seat => `<span class="pointer ${sideOf(seat, snapshot.mySeat)}" ${match.turn === seat || match.pending?.source === seat ? 'data-lit' : ''}>${winds[(seat + 4 - match.dealer) % 4]}</span>`).join('')}
+        ${seats.map(seat => `<span class="pointer ${sideOf(seat, snapshot.mySeat)}" ${compassSeat(match) === seat ? 'data-lit' : ''}>${winds[(seat + 4 - match.dealer) % 4]}</span>`).join('')}
         <div class="compass-text"><span>${phaseName(match)}</span><strong>${match.tilesLeft}</strong><small>余牌</small></div>
       </div>
       ${seats.map(seat => {
@@ -408,7 +541,7 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
         <time class="clock" role="timer" ${!scored && snapshot.turnDeadline != null ? '' : 'hidden'} aria-label="剩余时间"></time></div>
       ${!scored && (warning || snapshot.message) ? `<div class="notice" role="alert">${escape(warning || snapshot.message || '')}</div>` : ''}
       <div class="tray-tiles">${scored || snapshot.mySeat < 0 ? '' : `${hand(match, snapshot)}${meldRow(match.melds[mine], mine, 'south')}`}</div>
-      <div class="tray-foot">${player(snapshot, mine)}
+      <div class="tray-foot" ${snapshot.mySeat >= 0 ? 'data-self' : ''}>${player(snapshot, mine)}
         <div class="round-meta">${match.family === 'riichi' ? `${match.honba} 本场 · 供托 ${match.sticks} 枚${match.furiten ? ' · 振听' : ''}`
           : direction || (match.wins.length ? `已和 ${match.wins.length} 家` : `第 ${snapshot.round} 手`)}</div></div>
     </section>` : `<div class="court seating-court">
@@ -485,6 +618,9 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
     render();
     recentAction = false;
     if (!match) return;
+    if (same && before && compassSeat(match) !== compassSeat(before) && !reduced.matches) {
+      body.querySelector('.pointer[data-lit]')?.animate([{ opacity: .55 }, { opacity: 1 }], { duration: 200, easing: 'ease' });
+    }
     if (old && (!before || !same || before.stage === 'between' && match.stage === 'discard')) {
       body.querySelectorAll<HTMLElement>('.hand-tile').forEach((tile, index) => animate('deal-tile', tile, body.querySelector('.compass')?.getBoundingClientRect(), 230, index * 13));
       void sound.play('shuffle');
@@ -558,18 +694,23 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
     render();
   }
 
-  function showRules(open: boolean) {
+  function showRules(open: boolean, control?: HTMLElement) {
     if (!state) return;
+    const trigger = control ?? (rulesTrigger?.isConnected ? rulesTrigger : body.querySelector<HTMLElement>('[data-cmd=rules]'));
+    trigger?.setAttribute('aria-expanded', String(open));
     modal.hidden = !open;
+    host.toggleAttribute('data-rules-open', open);
     body.inert = open;
-    if (!open) { body.querySelector<HTMLButtonElement>('[data-cmd=rules]')?.focus({ preventScroll: true }); return; }
+    if (!open) {
+      trigger?.focus({ preventScroll: true });
+      rulesTrigger = null;
+      return;
+    }
+    rulesTrigger = trigger;
     release();
-    modal.innerHTML = `<section role="dialog" aria-modal="true" aria-labelledby="rules-title" class="rules">
-      <header><h3 id="rules-title">本桌规则</h3>${button('关闭', 'close-rules')}</header>
-      <div class="rule-copy" tabindex="0">${rules[state.game].map(([title, text]) => `<h4>${title}</h4><p>${text}</p>`).join('')}
+    modal.innerHTML = tableRulesMarkup('mahjong-rules', gameNames[state.game], state.game, `${rules[state.game].map(([title, text]) => `<h4>${title}</h4><p>${text}</p>`).join('')}
       ${state.game === 'sichuan' ? `<p>本桌换三张已${state.exchange ? '开启' : '关闭'}。</p>` : ''}
-      <h4>操作</h4><p>点选提起手牌，再点一次出牌，也可以拖进桌内松手。出牌限时 30 秒，超时优先打出刚摸的合法牌。应牌窗口为 15 秒。${state.game === 'sichuan' ? '换牌和定缺各限时 15 秒。' : ''}</p></div>
-    </section>`;
+      <h4>操作</h4><p>点选提起手牌，再点一次出牌，也可以拖进桌内松手。出牌限时 30 秒，超时优先打出刚摸的合法牌。应牌窗口为 15 秒。${state.game === 'sichuan' ? '换牌和定缺各限时 15 秒。' : ''}</p>`, 'data-cmd="close-rules"');
     modal.querySelector<HTMLButtonElement>('button')?.focus();
   }
 
@@ -689,12 +830,15 @@ export function mountMahjong(host: HTMLElement, options: TableOptions) {
     } else if (event.key === 'Tab' && !modal.hidden) {
       event.preventDefault();
       const close = modal.querySelector<HTMLElement>('button');
-      (root.activeElement === close ? modal.querySelector<HTMLElement>('.rule-copy') : close)?.focus();
+      (root.activeElement === close ? modal.querySelector<HTMLElement>('.mm-table-rules-copy') : close)?.focus();
     }
   });
   return {
     update, setSound: sound.setEnabled, unlockSound: sound.unlock, previewSound: () => sound.play('mjTile'),
+    openRules: (control: HTMLElement) => showRules(true, control),
     destroy() {
+      rulesTrigger?.setAttribute('aria-expanded', 'false');
+      host.removeAttribute('data-rules-open');
       destroyed = true;
       release();
       browser.clearTimeout(clock);

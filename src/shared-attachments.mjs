@@ -1,13 +1,13 @@
 import {fromBase64, toBase64} from './room-map.mjs';
 
-export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
-export const MAX_ROOM_ATTACHMENT_BYTES = 128 * 1024 * 1024;
+export const MAX_NATIVE_FALLBACK_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 export const ATTACHMENT_TYPES = Object.freeze({
   'image/png':'png', 'image/jpeg':'jpg', 'image/webp':'webp', 'image/gif':'gif', 'image/avif':'avif',
   'audio/mpeg':'mp3', 'audio/ogg':'ogg', 'audio/wav':'wav', 'audio/webm':'webm', 'audio/mp4':'m4a',
 });
 const chunkSize = 8192;
 const windowSize = 4;
+export {chunkSize as attachmentChunkSize, windowSize as attachmentWindowSize};
 const idleMs = 30000;
 const hashPattern = /^[a-f0-9]{64}$/;
 
@@ -17,9 +17,9 @@ export async function attachmentHash(blob) {
 }
 
 export function attachmentPath(path) {
-  if (typeof path!=='string' || path.length>240) throw Error('附件路径过长或无效');
+  if (typeof path!=='string') throw Error('附件路径无效');
   const parts = path.normalize('NFC').split('/');
-  if (parts.length>12 || parts.some(part=>!part || part!==part.trim() || part.endsWith('.') || part.startsWith('.')
+  if (parts.some(part=>!part || part!==part.trim() || part.endsWith('.') || part.startsWith('.')
       || /[\\<>:"|?*%#\u0000-\u001f\u007f]/.test(part)
       || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
     throw Error('附件需要使用有效的相对路径');
@@ -27,10 +27,38 @@ export function attachmentPath(path) {
   return parts.join('/');
 }
 
+function isNativeUpload(path,type,kind) {
+  return typeof type==='string' && type.startsWith(kind+'/')
+    && Object.hasOwn(ATTACHMENT_TYPES,type) && typeof path==='string' && path.startsWith('user/images/');
+}
+
+export function isNativeFloorImage({path,type,nativeFloorImage}) {
+  return nativeFloorImage===true && isNativeUpload(path,type,'image');
+}
+
+export function isNativeGeneratedFloorImage({path,type,nativeGeneratedImage}) {
+  return nativeGeneratedImage===true && isNativeUpload(path,type,'image');
+}
+
+export function usesScopedNativeImage(entry,bytes) {
+  return isNativeFloorImage(entry)
+    || (bytes>MAX_NATIVE_FALLBACK_ATTACHMENT_BYTES && isNativeGeneratedFloorImage(entry));
+}
+
+export function isNativeFloorAudio({path,type,nativeFloorAudio}) {
+  return nativeFloorAudio===true && isNativeUpload(path,type,'audio');
+}
+
+export function isNativeFloorMedia(entry) {
+  return isNativeFloorImage(entry) || isNativeFloorAudio(entry);
+}
+
 export function validAttachment(entry) {
   if (!entry || typeof entry.hash!=='string' || !hashPattern.test(entry.hash)
       || typeof entry.type!=='string' || !Object.hasOwn(ATTACHMENT_TYPES,entry.type)
-      || !Number.isSafeInteger(entry.bytes) || entry.bytes<1 || entry.bytes>MAX_ATTACHMENT_BYTES) return false;
+      || !Number.isSafeInteger(entry.bytes) || entry.bytes<1
+      || (entry.nativeFloorImage===true && !isNativeFloorImage(entry))
+      || (entry.nativeFloorAudio===true && !isNativeFloorAudio(entry))) return false;
   try{
     const suffix=entry.path.split('.').at(-1).toLowerCase();
     const format=ATTACHMENT_TYPES[entry.type];
@@ -42,9 +70,9 @@ const allAttachments = view => (view?.results ?? []).flatMap(result=>result.atta
 const cacheKey = (roomId,hash) => 'attachment:'+roomId+':'+hash;
 
 export function createSharedAttachments({store,view,connection,changed,entries=allAttachments,
-   validate=validAttachment,prefix='attachment',onReady=()=>{}}) {
+   validate=validAttachment,prefix='attachment',onReady=()=>{},onProgress=()=>{}}) {
   const urls = new Map(), verified = new Set(), failed = new Map(), acknowledged = new Set();
-  const sending = new WeakMap();
+  const sending = new WeakMap(), senderReads = new Map();
   let transfer, pumping = false, generation = 0;
   const makeBlob = (parts,type) => new Blob(parts,{type});
 
@@ -54,7 +82,7 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
       // WebKit can reject a Blob created in the script iframe when writing to the host database.
       const bytes=await blob.arrayBuffer();
       if(!current())return;
-      if(store.saveAttachment)await store.saveAttachment(roomId,entry.hash,bytes,MAX_ROOM_ATTACHMENT_BYTES);
+      if(store.saveAttachment)await store.saveAttachment(roomId,entry.hash,bytes);
       else await store.put(key,bytes);
     }
     verified.add(key);
@@ -73,17 +101,23 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
     return blob;
   }
 
-  async function prepare(path,file,expectedKind) {
+  async function prepare(path,file,expectedKind,nativeFloorImage=false,nativeFloorAudio=false) {
     const type = file?.type;
+    const nativeImage = isNativeFloorImage({path,type,nativeFloorImage});
+    const nativeAudio = isNativeFloorAudio({path,type,nativeFloorAudio});
     if (typeof file?.arrayBuffer!=='function' || typeof file?.slice!=='function'
         || !Object.hasOwn(ATTACHMENT_TYPES,type) || !type.startsWith(expectedKind+'/')
-        || !Number.isSafeInteger(file.size) || file.size<1 || file.size>MAX_ATTACHMENT_BYTES) {
-      throw Error('请提交不超过 16 MiB 的受支持图片或音频文件');
+        || !Number.isSafeInteger(file.size) || file.size<1) {
+      if(nativeImage)throw Error('请提交有效的酒馆原生图片');
+      if(nativeAudio)throw Error('请提交有效的酒馆原生音频');
+      throw Error('请提交有效的受支持图片或音频文件');
     }
     const relative = attachmentPath(path);
     const blob = makeBlob([await file.arrayBuffer()],type);
     if(blob.size!==file.size)throw Error('附件长度有误');
     const entry = {path:relative,type,bytes:blob.size,hash:await attachmentHash(blob)};
+    if(nativeImage)entry.nativeFloorImage=true;
+    if(nativeAudio&&blob.size>MAX_NATIVE_FALLBACK_ATTACHMENT_BYTES)entry.nativeFloorAudio=true;
     if(!validAttachment(entry))throw Error('文件后缀需要与图片或音频的实际类型一致');
     return {entry,blob};
   }
@@ -92,10 +126,40 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
     return entries(view()).filter(entry=>entry.hash===hash && validate(entry));
   }
 
+  // Scope a single source read to this connection, transfer, room and floor.
+  // The same rule applies to native uploads, extension media and V2 packets.
+  // Bytes from the local store are never evidence of a right to receive them.
+  function transferScope(roomId,entry) {
+    const state=view();
+    if(!entry||state?.id!==roomId)return null;
+    if(prefix!=='attachment')return JSON.stringify([prefix,entry.channel,entry.id,entry.hash,entry.bytes]);
+    const floor=state.results?.find(row=>row.attachments?.includes(entry));
+    return floor?JSON.stringify([roomId,state.branch?.id??null,floor.id,floor.variant??0,
+      entry.owner,entry.path,entry.type,entry.hash,entry.bytes,entry.nativeFloorAudio,entry.nativeFloorImage]):null;
+  }
+
+  function dropBlob(read) {
+    clearTimeout(read.timer);
+    read.blob=null;
+  }
+
+  function releaseSender(conn) {
+    const read=senderReads.get(conn);
+    if(read)dropBlob(read);
+    senderReads.delete(conn);
+  }
+
   async function sendWindow(conn,roomId,message,current) {
-    const entry = descriptors(message.hash)[0];
-    const first = message.start;
-    if (!entry || !Number.isSafeInteger(first) || first<0 || first%windowSize!==0
+    const available=descriptors(message.hash),prior=senderReads.get(conn);
+    const continuing=prior?.id===message.transferId;
+    const entry=continuing?available.find(row=>transferScope(roomId,row)===prior.scope)??available[0]:available[0];
+    const first=message.start,scope=transferScope(roomId,entry),branch=view()?.branch?.id??null;
+    if(continuing&&(!scope||prior.roomId!==roomId||prior.branch!==branch||prior.hash!==message.hash)){
+      dropBlob(prior);
+      throw Error('附件请求已过期或格式无效');
+    }
+    if(continuing&&prior.scope!==scope)dropBlob(prior);
+    if (!entry || !scope || !Number.isSafeInteger(first) || first<0 || first%windowSize!==0
         || first*chunkSize>=entry.bytes || typeof message.transferId!=='string'
         || !/^[a-f0-9-]{36}$/i.test(message.transferId)) throw Error('附件请求已过期或格式无效');
     const active=sending.get(conn);
@@ -106,11 +170,23 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
     }
     const task={id:message.transferId,start:first,next:null};
     sending.set(conn,task);
-    const needed=()=>current()&&!task.next&&descriptors(entry.hash).length>0;
+    const authorized=()=>current()&&descriptors(entry.hash).some(row=>transferScope(roomId,row)===scope);
+    let read,source;
     try {
-      const blob = await get(roomId,entry);
+      if(!authorized())return;
+      if(continuing&&prior.scope===scope)read=prior;
+      else {
+        releaseSender(conn);
+        read={id:task.id,roomId,branch,hash:entry.hash,scope,blob:null,timer:null};
+        senderReads.set(conn,read);
+      }
+      source=read.blob??=get(roomId,entry);
+      clearTimeout(read.timer);
+      const needed=()=>authorized()&&!task.next&&senderReads.get(conn)===read&&read.blob===source;
+      const blob=await source;
       if (!needed()) return;
       if (!blob) {
+        if(read)dropBlob(read);
         conn.send({type:prefix+'-error',hash:entry.hash,transferId:message.transferId});
         return;
       }
@@ -119,7 +195,14 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
         if (!needed()) return;
         conn.send({type:prefix+'-chunk',hash:entry.hash,transferId:message.transferId,index,data:toBase64(new Uint8Array(part))});
       }
-    } finally {
+      if(read&&(first+windowSize)*chunkSize>=blob.size)dropBlob(read);
+    }catch(error){
+      if(read)dropBlob(read);
+      throw error;
+    }finally {
+      if(read&&!authorized())dropBlob(read);
+      // The existing idle interval only releases bytes between windows.
+      if(read?.blob===source&&source)read.timer=setTimeout(()=>dropBlob(read),idleMs);
       sending.delete(conn);
       if(task.next&&task.next.current()){
         const next=task.next;
@@ -129,8 +212,11 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
   }
 
   function stop() {
-    clearTimeout(transfer?.timer);
     transfer = null;
+  }
+  function pauseReceiving() {
+    generation++;
+    stop();
   }
   function fail(current,error) {
     if (transfer!==current) return;
@@ -140,8 +226,6 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
     void pump();
   }
   function request(current) {
-    clearTimeout(current.timer);
-    current.timer = setTimeout(()=>fail(current,'附件同步超时'),idleMs);
     current.conn.send({type:prefix+'-window',hash:current.entry.hash,start:current.parts.length,transferId:current.id});
   }
   function acknowledge(conn,entry,blob) {
@@ -200,27 +284,25 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
       if (bytes.length!==remaining) throw Error('附件分片长度不符');
       parts.push(bytes);
       if ((index+1)*chunkSize>=entry.bytes) {
-        clearTimeout(current.timer);
         const blob = makeBlob(parts,entry.type);
         if (await attachmentHash(blob)!==entry.hash) throw Error('附件完整性校验失败');
         if (transfer!==current || current.conn!==connection() || !descriptors(entry.hash).length) return;
+        onProgress();
         await save(current.roomId,entry,blob,()=>transfer===current && current.conn===connection());
         if (transfer!==current || current.conn!==connection()) return;
         stop();
         acknowledge(current.conn,entry,blob);
         void pump();
       } else if (parts.length%windowSize===0) {
+        onProgress();
         request(current);
-      } else {
-        clearTimeout(current.timer);
-        current.timer = setTimeout(()=>fail(current,'附件同步超时'),idleMs);
       }
     } catch(error) {fail(current,error.message);}
   }
 
   function reset(full=false) {
-    generation++;
-    stop();
+    pauseReceiving();
+    for(const conn of senderReads.keys())releaseSender(conn);
     acknowledged.clear();
     failed.clear();
     if (full) {
@@ -232,7 +314,7 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
 
   async function open(entry) {
     const roomId = view()?.id;
-    if (!descriptors(entry.hash).length) return null;
+    if (!validate(entry)||!descriptors(entry.hash).length) return null;
     let url = urls.get(entry.hash);
     if (url) return url;
     const blob = await get(roomId,entry);
@@ -246,7 +328,7 @@ export function createSharedAttachments({store,view,connection,changed,entries=a
   }
 
   return {
-    prepare, save, read:get, sendWindow, receive, pump, reset, open,
+    prepare, save, read:get, sendWindow, releaseSender, receive, pump, pauseReceiving, reset, open,
     forget(hash){
       acknowledged.delete(hash);
       failed.delete(hash);

@@ -17,15 +17,30 @@ export function createDirectory({leaseMs=300000,now=Date.now,allocate=()=>String
   if(req.method==='GET'&&url.pathname==='/health'){send(200,{ok:true,service:'miemie-lobby-directory',version:'0.2.0'});return;}
   if(limited('ip:'+ip,100)){send(429,{error:'请求过于频繁，请一分钟后再试'});return;}
   try{
-   cleanup();let raw='';for await(const chunk of req){raw+=chunk;if(Buffer.byteLength(raw)>4096){send(413,{error:'请求过大'});return;}}
+   // Decode across HTTP chunks so a multibyte password cannot change at a packet boundary.
+   cleanup();req.setEncoding('utf8');let raw='';
+   for await(const chunk of req)raw+=chunk;
    let body;try{body=raw?JSON.parse(raw):{};}catch{send(400,{error:'请求格式无效'});return;}
-   const pass=body.password??'';if(typeof pass!=='string'||pass.length>64){send(400,{error:'密码最多 64 个字符'});return;}
+   if(!body||typeof body!=='object'||Array.isArray(body)){send(400,{error:'请求格式无效'});return;}
+   const pass=body.password??'';if(typeof pass!=='string'){send(400,{error:'密码必须是文本'});return;}
    if(req.method==='POST'&&url.pathname==='/rooms'){
     if(limited('create:'+ip,10)||rooms.size>=maxRooms){send(429,{error:'暂时不能创建更多房间'});return;}
-    if(typeof body.invite!=='string'||!/^MM1\.[\w-]{10,100}\.[\w-]{32}\.[\w-]{43}$/.test(body.invite)||typeof body.ownerToken!=='string'||!/^[\w-]{32}$/.test(body.ownerToken)){send(400,{error:'房间信息无效'});return;}
+    if(typeof body.invite!=='string'||!/^MM1\.[\w-]+\.[\w-]{32}\.[\w-]{43}$/.test(body.invite)||typeof body.ownerToken!=='string'||!/^[\w-]{32}$/.test(body.ownerToken)){send(400,{error:'房间信息无效'});return;}
     if(hashing>=8){send(503,{error:'服务繁忙，请稍后再试'});return;}
     hashing++;const salt=randomBytes(16).toString('hex');let hash;try{hash=await scrypt(pass,salt,32);}finally{hashing--;}
-    let code;for(let i=0;i<100;i++){const candidate=allocate();if(/^\d{6}$/.test(candidate)&&!rooms.has(candidate)){code=candidate;break;}}
+    // A collision must not reject a registration while a number is free.
+    let code=allocate();
+    if(!/^\d{6}$/.test(code)||rooms.has(code)) {
+     code=allocate();
+     if(!/^\d{6}$/.test(code)||rooms.has(code)) {
+      const start=randomInt(900000);
+      code=undefined;
+      for(let i=0;i<900000;i++){
+       const candidate=String(100000+(start+i)%900000);
+       if(!rooms.has(candidate)){code=candidate;break;}
+      }
+     }
+    }
     if(!code){send(503,{error:'房间号分配失败，请重试'});return;}
     const expiresAt=now()+leaseMs;rooms.set(code,{invite:body.invite,ownerHash:digest(body.ownerToken),salt,hash,expiresAt});send(201,{code,expiresAt,leaseMs});return;
    }
@@ -44,7 +59,7 @@ export function createDirectory({leaseMs=300000,now=Date.now,allocate=()=>String
    send(405,{error:'不支持的操作'});
   }catch{if(!res.headersSent)send(500,{error:'服务暂时不可用'});else res.end();}
  });
- server.on('close',()=>clearInterval(timer));server.requestTimeout=10000;server.headersTimeout=10000;
+ server.on('close',()=>clearInterval(timer));
  return server;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){const port=Number(process.env.PORT||18796),host=process.env.HOST||'127.0.0.1';createDirectory().listen(port,host,()=>console.log(`MieMie lobby directory listening on ${host}:${port}`));}

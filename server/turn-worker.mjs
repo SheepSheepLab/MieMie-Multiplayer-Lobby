@@ -23,7 +23,7 @@ export async function issueTurn(request,env,requestUpstream=fetch){
    method:'POST',
    headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
    body:JSON.stringify({ttl:credentialLifetime}),
-   signal:AbortSignal.timeout(4000),
+   signal:request.signal,
    redirect:'error',
   });
   if(!upstream.ok)throw Error();

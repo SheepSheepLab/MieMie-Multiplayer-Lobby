@@ -29,7 +29,15 @@ export function roomInventory(map,previous=[]){
     const key=i=>JSON.stringify([i.kind,i.data?.id??i.name]);
     const current=new Set(items.map(key));
     const old=previous.find(g=>g.title===title)?.items??[];
-    return {title,items:[...items,...old.filter(i=>!current.has(key(i))).map(i=>({...i,active:false,retained:true}))]};
+    const group={title,items:[...items,...old.filter(i=>!current.has(key(i))).map(i=>({...i,active:false,retained:true}))]};
+    if(title==='角色卡'){
+      // Only keep the envelope missing from the displayed rows. The room's
+      // content-addressed store reuses avatar blocks already in the map.
+      const {data,...envelope}=map.card;
+      group.cardSource={roomId:map.roomId,avatar:map.avatar,envelope,
+        primary:map.links.primary??null,additional:map.links.additional??[]};
+    }
+    return group;
   });
 }
 
@@ -41,5 +49,12 @@ export function bundleForResource(group,item) {
   if(!parent||item.retained||(item.active===false&&item.retained===undefined)){
     return {root:item,items:[item],bound:false};
   }
-  return {root:parent,items:group.items.filter(row=>!row.retained&&row.data!=null&&row.active!==false),bound:true};
+  const items=group.items.filter(row=>!row.retained&&row.data!=null&&row.active!==false);
+  const bundle={root:parent,items,bound:true};
+  if(group.title==='角色卡'&&group.cardSource){
+    const {roomId,avatar,envelope,primary,additional}=group.cardSource;
+    bundle.cardMap={roomId,avatar,card:{...envelope,data:parent.data},links:{primary,additional},
+      books:items.filter(row=>row.kind==='主世界书'||row.kind==='附加世界书').map(({name,data})=>({name,data}))};
+  }
+  return bundle;
 }

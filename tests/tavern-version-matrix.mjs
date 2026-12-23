@@ -16,6 +16,7 @@ const metadata = JSON.parse(await readFile('dist/MieMie-Extension-update.json'))
 const artifact = JSON.parse(await readFile('dist/' + metadata.asset.name));
 const pass = 'miemie-compat-fixture42';
 const story = '发布前联机验收的共同正文。';
+const plain = process.env.MIEMIE_TEST_PLAIN_STORY === '1';
 const status = ['HOST_ONLY_RELEASE_COMPAT', 'GUEST_ONLY_RELEASE_COMPAT'];
 const reply = [story, ...status.map((text, i) => '<user' + i + '><status>' + text + '</status></user' + i + '>')].join('\n');
 const rerolled='使用房主的流式设置重 Roll。';
@@ -27,6 +28,11 @@ async function client(minor, host, tag, network) {
   const origin = 'http://127.0.0.1:' + ((host ? hostBase : guestBase) + minor);
   const page = await browser.newPage({viewport: {width: 1060, height: 910}, reducedMotion: 'reduce'});
   const requests = [];
+  if(process.env.MIEMIE_TRACE){
+    page.on('pageerror',error=>console.log('Page error',error.message));
+    page.on('response',r=>{if(r.status()>=400)console.log(host,r.status(),new URL(r.url()).pathname)});
+    page.on('console',msg=>{if(msg.type()==='error')console.log('Browser',msg.text().slice(0,180));});
+  }
   page.setDefaultTimeout(40000);
   try {
     await page.route('**/*', route => {
@@ -35,7 +41,8 @@ async function client(minor, host, tag, network) {
         const request=route.request().postDataJSON();
         requests.push(request);
         if (!host) return route.fulfill({status: 400, json: {error: {message: 'Guest unexpectedly generated'}}});
-        const content=requests.length===3?reply.replace(story,rerolled):reply;
+        const response=plain?story:reply;
+        const content=requests.length===3?response.replace(story,rerolled):response;
         if(request.stream){
           const chunks=[content.slice(0,12),content.slice(12)].map(text=>({choices:[{index:0,delta:{content:text},finish_reason:null}]}));
           chunks.push({choices:[{index:0,delta:{},finish_reason:'stop'}]});
@@ -118,12 +125,13 @@ async function client(minor, host, tag, network) {
   }
 }
 
-async function approveMap(player) {
+async function waitForRoom(player) {
   const ready = player.main.getByRole('button', {name: '房间资源', exact: true});
   const confirm = player.control('map-confirm');
-  await ready.or(confirm).first().waitFor();
-  if (await confirm.isVisible()) await confirm.click();
-  await ready.waitFor();
+  await ready.or(confirm).or(player.control('map-retry')).first().waitFor();
+  assert.equal(await player.main.locator('[data-room-character], [data-meta-pill]').count(),0);
+  assert.equal(await confirm.count(),0,'Isolated rooms open without resource approval');
+  assert.ok(await ready.isVisible(),await player.main.locator('.mm-session-pause').allTextContents().then(xs=>xs.join(' ')));
 }
 
 async function verifyFloor(player, seat) {
@@ -131,6 +139,10 @@ async function verifyFloor(player, seat) {
     row.extra?.miemie_lobby_result && row.mes.includes(story)), story);
   const result = await player.page.evaluate(() => SillyTavern.getContext().chat.filter(row => row.extra?.miemie_lobby_result).map(row => row.mes));
   assert.equal(result.length, 1);
+  if(plain){
+    assert.equal(result[0],story);
+    return;
+  }
   assert.ok(result[0].includes(status[seat]));
   assert.ok(!result[0].includes(status[1 - seat]));
 }
@@ -152,20 +164,22 @@ async function pair(h, g, network) {
     await guest.field('invite').fill(invite);
     await guest.field('password').fill(pass);
     await guest.control('join').click();
-    await approveMap(guest);
+    await waitForRoom(guest).catch(async error=>{
+      for(const player of [host,guest])console.log((await player.main.innerText()).slice(-550));
+      throw error;
+    });
     assert.ok(await guest.page.evaluate(tag => {
       const c = SillyTavern.getContext();
-      return !!c.chatMetadata.miemie_room_id && !c.characters.some(row => row.name === 'Lobby QA ' + tag);
+      const card=c.characters[c.characterId],room=c.chatMetadata.miemie_room_id;
+      return !!room && card?.name==='Lobby QA '+tag && card.data?.extensions?.miemie_guest_room?.id===room
+        && !card.description && !card.data.extensions.world && !card.data.extensions.tavern_helper && !card.data.extensions.regex_scripts;
     }, tag));
     stage = 'start';
     await guest.control('ready').click();
     await host.control('start').click();
     const enter = p => p.page.getByRole('button', {name: '踏入故事'});
-    await Promise.race([enter(host).waitFor(), guest.control('map-confirm').waitFor()]);
-    if (await guest.control('map-confirm').isVisible()) {
-      await approveMap(guest);
-      await host.control('start').click();
-    }
+    await enter(host).waitFor();
+    assert.equal(await guest.control('map-confirm').count(),0);
     await Promise.all([enter(host).click(), enter(guest).click()]);
     stage = 'generate and distribute';
     await host.page.evaluate(()=>{
@@ -194,7 +208,7 @@ async function pair(h, g, network) {
     await guest.control('open:library').click();
     await guest.field('resumePassword').fill(pass);
     await guest.main.locator('[data-act^="resume-room:"]').click();
-    await approveMap(guest);
+    await waitForRoom(guest);
     await verifyFloor(guest, 1);
     stage = 'native history after reconnect';
     await guest.control('close').click();
@@ -215,20 +229,31 @@ async function pair(h, g, network) {
     assert.equal(guest.requests.length,0);
     assert.equal(await host.page.evaluate(()=>window.fixtureNativeStarts),2);
     const history=JSON.stringify(host.requests[1].messages);
-    assert.ok(history.includes(status[1]),'the model must see the guest status from the previous round');
+    if(plain){
+      for(const request of host.requests)assert.doesNotMatch(JSON.stringify(request.messages),/状态栏|<\/?status>|裁判记录/);
+      assert.ok(host.requests[1].messages.some(m=>m.role==='assistant'&&m.content===story));
+    }else{
+      const replies=host.requests[1].messages.filter(m=>m.content?.includes(status[1]));
+      assert.equal(replies.length,1);
+      assert.equal(replies[0].role,'assistant');
+      assert.equal(replies[0].content,reply);
+      assert.doesNotMatch(history,/裁判记录/);
+    }
     assert.doesNotMatch(history,/miemie-lobby-action:|MM[a-f\d]{32}REQUESTX/);
     stage = 'reroll follows host streaming';
     await host.action.locator('[data-act^="reroll:"]').click();
     await host.page.locator('[data-confirm-accept]').click();
     await guest.action.locator('[data-act="vote:yes"]').click();
     for(const [player,seat] of [[host,0],[guest,1]]){
-      await player.page.waitForFunction(({rerolled,wanted,privateStatus})=>{
+      await player.page.waitForFunction(({rerolled,wanted,privateStatus,plain})=>{
         const floors=SillyTavern.getContext().chat.filter(row=>row.extra?.miemie_lobby_result);
+        if(plain)return floors.length===2&&floors[1].mes===rerolled;
         return floors.length===2&&floors[1].mes.includes(rerolled)&&floors[1].mes.includes(wanted)
           &&!floors[1].mes.includes(privateStatus);
-      },{rerolled,wanted:status[seat],privateStatus:status[1-seat]});
+      },{rerolled,wanted:status[seat],privateStatus:status[1-seat],plain});
     }
     assert.equal(host.requests.length,3);
+    if(plain)assert.doesNotMatch(JSON.stringify(host.requests[2].messages),/状态栏|<\/?status>|裁判记录/);
     assert.equal(host.requests[2].stream,true);
     assert.equal(guest.requests.length,0);
     assert.ok(await host.page.evaluate(async()=>(await import('/scripts/openai.js')).oai_settings.stream_openai));
@@ -257,3 +282,5 @@ try {
   await browser?.close();
   signaling?.close();
 }
+
+process.exit(process.exitCode??0);

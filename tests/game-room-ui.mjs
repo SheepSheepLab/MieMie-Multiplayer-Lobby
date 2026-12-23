@@ -48,7 +48,7 @@ async function run(){
       const context = {
         name1:name, characterId:0, getCurrentChatId:()=>chat, chat:[],
         characters:[{avatar,name:card.data.name,data:card.data}],
-        getCharacters:async()=>{}, selectCharacterById:async()=>{},
+        getCharacters:async()=>{}, selectCharacterById:async i=>{context.characterId=i;},
         getRequestHeaders:()=>({'Content-Type':'application/json'}),
         openCharacterChat:async id=>{
           chat=id;
@@ -70,7 +70,15 @@ async function run(){
       image.getContext('2d').fillRect(0,0,4,4);
       window.fetch=async(url,options)=>{
         if(String(url).startsWith('/thumbnail?'))return nativeFetch(image.toDataURL());
-        if(url==='/api/characters/export')return Response.json(card);
+        if(new URL(url,location.href).pathname==='/api/characters/export')return Response.json(card);
+        if(url==='/api/characters/import'){
+          const avatar=options.body.get('preserved_name');
+          const raw=JSON.parse(await options.body.get('avatar').text());
+          const character={...raw,avatar,name:raw.data.name};
+          context.characters.push(character);
+          return Response.json({file_name:avatar,character});
+        }
+        if(url==='/api/characters/edit-avatar')return Response.json({ok:true});
         if(url==='/api/characters/chats')return Response.json(Object.keys(chats).map(file_id=>({file_id})));
         if(url==='/api/chats/get')return Response.json(chats[JSON.parse(options.body).file_name]??[]);
         if(url==='/api/chats/save'){
@@ -133,11 +141,9 @@ async function run(){
     catch(error){throw Error(await player.main.innerText(),{cause:error});}
     const approve=player.control('map-confirm'),ready=player.main.getByRole('button',{name:'房间资源',exact:true});
     await approve.or(ready).first().waitFor();
-    if(await approve.isVisible()){
-      await player.main.locator('[data-room-character]').selectOption('fixture.png');
-      await approve.click();
-      await ready.waitFor();
-    }
+    assert.equal(await player.main.locator('[data-room-character]').count(),0);
+    assert.equal(await approve.count(),0);
+    await ready.waitFor();
     await player.openGames();
   }
   async function resumeRoom(player){
@@ -366,12 +372,14 @@ async function run(){
   await host.games.getByText('擂台等候 · 石泉').waitFor();
 
   await chatOrb.click();
+  await chat.locator('[data-chat-expand]').click();
   await chat.locator('[data-field="chat"]').fill('在游戏室中发出的测试消息');
   await chat.getByRole('button',{name:'发送'}).click();
   await chat.getByText('在游戏室中发出的测试消息',{exact:true}).waitFor();
   await guest.page.locator('[data-lobby-tool=chat] .mm-orb-badge').filter({hasText:/^1$/}).waitFor();
   assert.ok(await host.games.locator('.mm-xq-board').isVisible());
   await host.page.screenshot({path:`${shots}/game-chat-${engine.name()}.png`});
+  await chat.locator('[data-chat-collapse]').click();
   await chat.locator('[data-tool-back]').click();
   await chat.waitFor({state:'hidden'});
 
@@ -403,7 +411,9 @@ async function run(){
   await host.page.locator('[data-confirm-cancel]').waitFor();
   assert.equal(await host.page.locator('.mm-confirmation [data-lobby-tool=chat]').count(),1);
   await chatOrb.click();
+  await chat.locator('[data-chat-expand]').click();
   await chat.locator('[data-field="chat"]').fill('弹窗期间保留的聊天草稿');
+  await chat.locator('[data-chat-collapse]').click();
   await chat.locator('[data-tool-back]').click();
   await chat.waitFor({state:'hidden'});
   await host.page.keyboard.press('ArrowRight');

@@ -22,16 +22,21 @@
   mask-image:linear-gradient(#000 0% 65%,transparent 100%); -webkit-mask-image:linear-gradient(#000 0% 65%,transparent 100%);
 }
 .rim { z-index:-1; inset:7px; border:1px solid #e9d0a22b; border-radius:5px; box-shadow:inset 0 0 0 3px #101f1b36; }
-.scorebar { min-width:0; display:grid; grid-template-columns:minmax(max-content,1fr) auto minmax(0,1fr); align-items:start; gap:8px; }
-.game-name { display:grid; gap:4px; }
+.scorebar {
+  min-width:0; display:grid; align-items:start; gap:4px 8px;
+  grid-template:"name bottom tools" auto "name bottom stats" auto / minmax(0,1fr) auto minmax(0,1fr);
+}
+.table-stats { display:contents; }
+.table-tools { grid-area:tools; justify-self:end; display:flex; align-items:center; gap:5px; }
+.game-name { grid-area:name; display:grid; gap:4px; }
 .game-heading { display:flex; flex-wrap:wrap; align-items:center; gap:4px 7px; }
 .game-name strong { font-family:Songti SC,STSong,SimSun,serif; font-size:21px; line-height:1; letter-spacing:.06em; color:#ffefc9; text-shadow:0 2px 12px #09201c; white-space:nowrap; }
-.table .rules-trigger, .rules-panel header button { flex:none; min-height:27px; padding:2px 7px; border:1px solid #b3b78a7a; border-radius:5px; background:#142f28ed; color:#f0dbad; font-size:11px; }
-.table .rules-trigger:hover, .rules-panel header button:hover { background:#38533d; border-color:#d1ba80; }
+.table .rules-trigger { flex:none; min-height:27px; padding:2px 7px; border:1px solid #b3b78a7a; border-radius:5px; background:#142f28ed; color:#f0dbad; font-size:11px; }
+.table .rules-trigger:hover { background:#38533d; border-color:#d1ba80; }
 .game-name span, .multiplier span { font-size:11px; color:#d3d8bd; letter-spacing:.08em; }
-.multiplier { justify-self:end; display:flex; gap:7px; align-items:center; padding:5px 8px; color:var(--gold); background:#0d251ee8; border:1px solid #c2af786e; border-radius:6px; }
+.multiplier { grid-area:stats; justify-self:end; display:flex; gap:7px; align-items:center; padding:5px 8px; color:var(--gold); background:#0d251ee8; border:1px solid #c2af786e; border-radius:6px; }
 .multiplier strong { font-size:17px; font-variant-numeric:tabular-nums; line-height:1; }
-.bottom { --bottom-face:24px; display:grid; gap:4px; justify-items:center; font-size:10px; letter-spacing:.16em; color:#fff2cc; text-shadow:0 1px 5px #071814; }
+.bottom { grid-area:bottom; --bottom-face:24px; display:grid; gap:4px; justify-items:center; font-size:10px; letter-spacing:.16em; color:#fff2cc; text-shadow:0 1px 5px #071814; }
 .bottom > div { display:flex; }
 .back { flex:none; width:24px; height:34px; border-radius:3px; }
 .bottom :is(.card,.back) { width:var(--bottom-face); height:calc(var(--bottom-face) * 1.4); border-radius:3px; }
@@ -76,6 +81,16 @@
 .trick-left .play-label { justify-self:start; }
 .trick-right .play-label { justify-self:end; }
 .play-label { display:block; padding:3px 7px; max-width:100%; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; background:#09261fd9; border:1px solid #e1cc953d; border-radius:12px; font-size:11px; color:#f5e7be; }
+.trick[data-inline-caption] .play-label{
+  position:absolute;top:50%;translate:0 -50%;left:calc(50% + var(--played-width,0px) / 2 + 6px);
+  max-width:calc(50% - var(--played-width,0px) / 2 - 6px);
+}
+.trick-left[data-inline-caption] .play-label{
+  left:calc(var(--played-width,0px) + 6px);max-width:calc(100% - var(--played-width,0px) - 6px);
+}
+.trick-right[data-inline-caption] .play-label{
+  left:auto;right:calc(var(--played-width,0px) + 6px);max-width:calc(100% - var(--played-width,0px) - 6px);
+}
 .announcement { position:absolute; align-self:end; max-width:90%; bottom:0; padding:4px 8px; color:#f1d8a7; background:#152820e8; border:1px solid #c1a36b60; border-radius:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:12px; }
 .announcement.notice-left { justify-self:start; }
 .announcement.notice-right { justify-self:end; }
@@ -98,7 +113,7 @@
 .error { position:absolute; bottom:calc(100% + 8px); z-index:4; max-width:95%; padding:5px 9px; background:#351e17; border:1px solid #cb896b; border-radius:5px; color:#ffdbb6; font-size:12px; }
 .hand-area { display:grid; align-items:end; min-width:0; padding:13px 1px 2px; }
 .hand-area[data-empty] { padding:0; }
-.hand { --face:49px; --row-overlap:.7; display:grid; min-width:0; }
+.hand { --face:var(--player-hand-face,49px); --row-overlap:.7; display:grid; min-width:0; }
 .hand-row { align-items:end; }
 .hand-row + .hand-row { --hand-lift:5px; margin-block-start:calc(-1 * var(--face) * var(--row-overlap)); }
 .hand-row:has(+ .hand-row) { clip-path:inset(-13px -4px calc(var(--face) * var(--row-overlap) - 1px)); }
@@ -130,6 +145,7 @@
 }
 .compact-notice { display:none; }
 .table[data-short] .field .announcement { display:none; }
+.table[data-short] .field:has(.announcement) { padding-bottom:0; }
 .table[data-short] .compact-notice { display:block; }
 .table[data-short] .own-row:has(.compact-notice) .hand-meta { display:none; }
 .result { width:min(91%,340px); max-height:100%; overflow:auto; align-self:center; text-align:center; padding:12px 16px;
@@ -147,18 +163,6 @@
 .gain { color:#fbe1a0; }
 .loss { color:#e3a08c; }
 .effects { z-index:5; inset:0; overflow:hidden; container-type:size; }
-.rules-layer { position:absolute; z-index:6; inset:0; display:grid; place-items:center; padding:clamp(10px,4%,22px); background:#071511bb; }
-.rules-layer[hidden] { display:none; }
-.rules-panel { display:grid; grid-template-rows:auto minmax(0,1fr); width:min(100%,410px); min-height:0; max-height:100%; overflow:hidden; border:1px solid #a79b68; border-radius:9px; background:#142c24; box-shadow:0 12px 40px #060e0b9c; }
-.rules-panel header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:13px 15px; background:#213c30; border-bottom:1px solid #ad9c673d; }
-.rules-panel h2 { margin:0; color:#ffebbd; font-size:16px; }
-.rules-body { overflow:auto; overscroll-behavior:contain; padding:13px 16px 17px; color:#e5e7d4; font-size:13px; line-height:1.6; }
-.rules-body:focus-visible { outline:2px solid #f9d99f; outline-offset:-3px; }
-.rules-body h3 { margin:0 0 3px; color:#f6dba2; font-size:13px; }
-.rules-body h3:not(:first-child) { margin-top:13px; }
-.rules-body p,.rules-body ul { margin:0; }
-.rules-body p + p { margin-top:6px; }
-.rules-body ul { padding-inline-start:1.2em; }
 .effect {
   position:absolute; inset:0;
   --effect-ink:#ffdc94;
@@ -218,6 +222,7 @@
   100%{opacity:0;transform:translateY(-4px)}
 }
 .table[data-narrow] { gap:7px; }
+.table[data-narrow]:is([data-game=landlord],[data-game=fast]) .hand { --row-overlap:0; row-gap:6px; }
 .table[data-narrow] .game-name strong { font-size:16px; }
 .table[data-narrow] .game-heading { column-gap:5px; }
 .table[data-narrow] .rules-trigger { padding-inline:5px; }
@@ -271,8 +276,8 @@
   --accent-light:#efe0ac; --accent-dark:#c9aa6e; --accent-edge:#ffecb6;
 }
 .table-art { background:linear-gradient(180deg,#0d172466 0%,transparent 35%,var(--art-shade) 81%,var(--felt)),var(--scenery) center 53%/cover; }
-.table :is(.seat,.play-label,.rules-trigger,.multiplier,.announcement,.turn-clock:not([data-low]),.rules-panel,.result li) { background:var(--surface); }
-.table :is(.rules-panel header,.role:not(.gold)) { background:var(--surface-hi); }
+.table :is(.seat,.play-label,.rules-trigger,.multiplier,.announcement,.turn-clock:not([data-low]),.result li) { background:var(--surface); }
+.table .role:not(.gold) { background:var(--surface-hi); }
 .table .action { background:linear-gradient(var(--action-top),var(--action-bottom)); border-color:var(--outline); box-shadow:inset 0 0 0 2px #171f242e,0 3px 0 var(--surface); }
 .table .action:hover:enabled { background:linear-gradient(var(--action-top),var(--action-top)); border-color:var(--accent-edge); }
 .table .action.primary { background:linear-gradient(var(--accent-light),var(--accent-dark)); border-color:var(--accent-edge); }
@@ -283,9 +288,9 @@
 .table[data-tight] .game-name { gap:2px; }
 .table[data-tight] .action { height:29px; padding-block:3px; }
 .table[data-finished] { grid-template-rows:auto minmax(0,1fr) auto; }
-.scorebar:not([data-bottom]) { grid-template-columns:minmax(max-content,1fr) auto; }
 .scorebar .multiplier { white-space:nowrap; }
 .round-line { display:flex; align-items:center; gap:8px; }
+.round-line::after { content:var(--mm-table-kind,none); color:var(--muted); font-size:10px; white-space:nowrap; }
 .round-line button { padding:1px 3px; border:0; border-bottom:1px solid #e9d0a24d; background:var(--surface); color:var(--muted); white-space:nowrap; font-size:10px; }
 .round-line button:hover { color:var(--gold); }
 .opponents { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:6px; align-items:start; }
@@ -319,9 +324,16 @@
 .table[data-tight] .result-footer { margin-top:6px; }
 .table[data-tight] .result li { padding-block:2px; }
 .own-row .seat { max-width:76%; }
+.table:not([data-finished]) .hand-area:has(.hand,.chip-hand){position:relative;z-index:1;padding-block-end:0}
+.table:not([data-finished]) .hand-area:has(.hand) + .own-row,
+.table:not([data-finished],[data-tight]) .hand-area:has(.chip-hand) + .own-row{
+  margin-block-start:-11px;
+  pointer-events:none;
+}
+.table[data-tight]:not([data-finished]) .hand-area:has(.hand) + .own-row{margin-block-start:-7px}
 
 .table[data-game="sevens"] .field { container-type:size; padding-bottom:0; }
-.table[data-game="sevens"] .hand .card { aspect-ratio:var(--mm-sevens-card-ratio); border:0; }
+.table[data-game="sevens"] .hand .card { border:0; }
 .sevens-board {
   --slot-gap:2px;
   --row-gap:3px;
@@ -356,21 +368,28 @@
 
 .card-strip {
   --strip-card:43px;
-  --strip-face:min(var(--strip-card),var(--strip-limit,var(--strip-card)));
+  --strip-face:min(var(--strip-card),var(--strip-limit,var(--strip-card)),var(--strip-width-limit,var(--strip-card)));
   display:flex; justify-content:center; align-items:end; min-width:0;
 }
 .card-strip :is(.card,.back) { width:var(--strip-face); height:calc(var(--strip-face) * 1.4); border-radius:4px; }
 .card-strip :is(.card,.back) + :is(.card,.back) {
-  margin-inline-start:calc(var(--strip-face) * (var(--card-spacing) - 1));
+  margin-inline-start:calc(var(--strip-step,var(--strip-face) * var(--card-spacing)) - var(--strip-face));
+}
+.poker-field > .card-strip,.chip-hands .card-strip {
+  --strip-span:calc(100cqi - var(--strip-inline-reserve,0px));
+  --strip-width-limit:calc(var(--strip-span) / (1 + (var(--strip-length) - 1) * var(--card-spacing)));
+  --strip-step:clamp(calc(var(--strip-face) * var(--card-spacing)),calc((var(--strip-span) - var(--strip-face)) / max(1,var(--strip-length) - 1)),calc(var(--strip-face) + 5px));
 }
 .poker-field { display:grid; place-items:center; gap:5px; }
 .field-caption { color:var(--gold); font-size:12px; text-align:center; text-shadow:0 1px 5px #1b111a; }
-.chip-hands { display:flex; justify-content:center; align-items:end; gap:4px; }
+.chip-hands { container-type:inline-size; display:flex; justify-content:center; align-items:end; gap:4px; }
+.chip-hands:not([data-split]) .card-strip { --strip-inline-reserve:10px; }
 .chip-hand { flex:0 1 auto; min-width:0; padding:4px; display:grid; gap:3px; text-align:center; color:var(--muted); font-size:11px; border:1px solid transparent; border-radius:5px; }
 .chip-hand[data-active] { border-color:var(--outline); background:var(--surface); }
 .chip-hands[data-split] {
   display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:stretch;
-  width:min(100%,420px); margin-inline:auto; gap:10px;
+  width:min(100%,calc(2 * (var(--player-hand-face) + (var(--largest-hand) - 1) * var(--player-hand-step) + 12px) + 10px));
+  margin-inline:auto; gap:10px;
 }
 .chip-hands[data-split] .chip-hand {
   container-type:inline-size; padding:5px; align-content:end; border-color:#90b4bf65; background:#0e202b89;
@@ -378,9 +397,13 @@
 .chip-hands[data-split] .chip-hand[data-active] {
   border-color:var(--accent-dark); background:var(--surface);
 }
-.chip-hands[data-split] .card-strip {
-  --strip-limit:calc((100cqi - 1px) / (1 + (var(--largest-hand) - 1) * var(--card-spacing)));
+.table .chip-hands[data-split] .card-strip {
+  --strip-face:var(--player-hand-face);
+  --strip-step:var(--card-step,var(--player-hand-step));
+  display:grid;justify-content:stretch;
 }
+.split-hand-row { position:relative; display:flex; justify-content:center; }
+.split-hand-row + .split-hand-row { margin-block-start:calc(-.75 * var(--strip-face)); }
 .chip-hand-caption { display:grid; line-height:1.22; }
 .chip-hand-caption strong { color:var(--linen); font-weight:650; }
 .chip-hand[data-active] .chip-hand-caption strong { color:var(--accent-light); }
@@ -408,8 +431,6 @@
 .table[data-tight] .own-row .avatar { height:21px; width:21px; }
 .table[data-tight] .played { --face:26px; }
 
-.table[data-short] .poker-field .card-strip { --strip-card:clamp(13px,calc((100cqb - 52px) / 1.4),30px); }
-.table[data-tight] .poker-field .card-strip { --strip-card:clamp(13px,calc((100cqb - 38px) / 1.4),25px); }
 .table[data-tight] .poker-field :is(.field-caption,.play-label) { font-size:10px; line-height:1.12; }
 .table[data-tight] .poker-field .play-label { padding:2px 5px; }
 .table[data-tight] .poker-field .pot strong { font-size:14px; }
@@ -505,37 +526,39 @@
 .turn-status{max-width:100%}
 .turn-label{min-width:0}
 .turn-label span{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.table[data-narrow] .scorebar[data-bottom]{
-  grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;gap:3px 5px;align-items:center;
+.table[data-narrow] .scorebar{
+  grid-template:"name tools" minmax(29px,auto) "stats stats" minmax(20px,auto) / minmax(0,1fr) auto;
+  gap:3px 5px; align-items:center;
 }
-.table[data-narrow] .scorebar[data-bottom] .game-name{display:contents}
-.table[data-narrow] .scorebar[data-bottom] .game-heading{grid-area:1/1;flex-wrap:nowrap}
-.table[data-narrow] .scorebar[data-bottom] .round-line{grid-area:2/1}
-.table[data-narrow] .scorebar[data-bottom] .multiplier{grid-area:1/2}
-.table[data-narrow] .scorebar[data-bottom] .bottom{grid-area:2/2;display:flex;gap:4px;justify-self:end;align-items:center}
+.table[data-narrow] .scorebar .game-name{display:contents}
+.table[data-narrow] .scorebar .game-heading{grid-area:name;flex-wrap:nowrap}
+.table[data-narrow] .scorebar .game-heading strong{white-space:normal;overflow-wrap:anywhere}
+.table[data-narrow] .scorebar .round-line{grid-area:stats;justify-self:start}
+.table[data-narrow] .scorebar .table-stats{grid-area:stats;display:flex;gap:6px;align-items:center;justify-self:center}
+.table[data-narrow] .scorebar .bottom{display:flex;gap:4px;align-items:center}
 .table[data-narrow] .scorebar .bottom{--bottom-face:16px}
 .table[data-narrow] .seat .avatar{width:17px;height:17px;font-size:11px}
 .table[data-tight] .play-space{column-gap:3px}
 /* A narrow table keeps all opponents above the shared cards so no seat covers a pip. */
-.table[data-seats-above] .play-space{
+.table:not([data-compact-landscape],[data-game=sevens]) .play-space{
   grid-template-areas:"left far right" "middle middle middle";grid-template-rows:auto minmax(0,1fr);grid-template-columns:repeat(3,minmax(0,1fr));row-gap:4px;
 }
-.table[data-seats-above]:not([data-game="sevens"]) .play-space:has(.opponents[data-count="2"]){grid-template-columns:1fr 0 1fr}
+.table:not([data-compact-landscape],[data-game=sevens]) .play-space:has(.opponents[data-count="2"]){grid-template-columns:minmax(0,1fr) 0 minmax(0,1fr)}
 .table[data-seats-above] .play-space .seat{padding:2px 3px;gap:3px}
 .table[data-seats-above] .play-space .turn-dot{display:none}
 
 /* Seat the controls beside the played cards when the game-room frame is shallow. */
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]){
   grid-template-columns:minmax(57px,12%) minmax(0,1fr) minmax(57px,12%) minmax(165px,32%);
-  grid-template-rows:auto minmax(0,1fr) auto auto;
-  grid-template-areas:"score score score score" "left felt right command" "hand hand hand hand" "self self self self";
+  grid-template-rows:auto auto minmax(0,1fr) auto auto;
+  grid-template-areas:"score score score score" "left far right right" "felt felt felt command" "hand hand hand hand" "self self self self";
 }
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .scorebar{grid-area:score}
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .play-space{display:contents}
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .field{grid-area:felt;padding-bottom:0}
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .play-space .seat{align-self:center}
-.table[data-compact-landscape]:not([data-finished])[data-game=fast] .play-space .far{grid-area:1/2;justify-self:center}
-.table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .actions{grid-area:command;align-self:center;gap:3px}
+.table[data-compact-landscape]:not([data-finished])[data-game=fast] .play-space .far{grid-area:far;justify-self:center}
+.table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .actions{grid-area:command;align-self:end;gap:3px}
 .table[data-compact-landscape]:is([data-game=landlord],[data-game=fast]) .turn-status{min-height:16px}
 .table[data-compact-landscape]:is([data-game=landlord],[data-game=fast]) .action-row .action{height:24px}
 .table[data-compact-landscape] .scorebar .rules-trigger{min-height:22px}
@@ -548,52 +571,6 @@
 .table[data-compact-landscape]:not([data-finished]):is([data-game=landlord],[data-game=fast]) .hand-area{grid-area:hand;padding-top:4px}
 .table[data-compact-landscape]:is([data-game=holdem],[data-game=blackjack]) .table-notice{flex-basis:100%;max-width:100%}
 .table[data-compact-landscape]:not([data-finished]):is([data-game=holdem],[data-game=blackjack]) { row-gap:1px; }
-.table[data-compact-landscape][data-game=blackjack]:not([data-finished]):has(.hand-area .chip-hands[data-split]) {
-  /* Give each split group room for five cards at the shared table size. */
-  grid-template-columns:minmax(156px,1.3fr) minmax(180px,1fr) minmax(0,.9fr);
-}
-.table[data-compact-landscape]:not([data-finished]) .poker-field:has(.card-strip) {
-  gap:2px;
-}
-.table[data-compact-landscape] .poker-field > .field-caption {
-  font-size:9px; line-height:1.1; letter-spacing:normal;
-  max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-}
-.table[data-compact-landscape] .poker-field:has(.card-strip) > .play-label {
-  padding:0 4px; gap:3px; font-size:9.5px; line-height:1.1;
-}
-.table[data-compact-landscape] .poker-field .pot strong { font-size:11px; }
-.table[data-compact-landscape] .poker-field > .card-strip {
-  --strip-card:clamp(16px,calc(19px + (var(--landscape-table-height) - 195px) * .44),24px);
-  --strip-limit:min(calc((100cqb - 28.25px) / 1.4),calc(100cqi / (1 + (var(--strip-length) - 1) * var(--card-spacing))));
-}
-@container (max-height:61.9px) {
-  .table[data-compact-landscape]:not([data-finished]) .poker-field:has(.card-strip) {
-    grid-template:"caption cards status" auto / auto auto auto; column-gap:6px;
-  }
-  .table[data-compact-landscape] .poker-field > .field-caption {
-    grid-area:caption; justify-self:end; max-width:96px;
-  }
-  .table[data-compact-landscape] .poker-field:has(.card-strip) > .play-label {
-    grid-area:status; justify-self:start; max-width:64px;
-  }
-  .table[data-compact-landscape] .poker-field > .card-strip {
-    grid-area:cards;
-    --strip-limit:min(calc((100cqb - 2px) / 1.4),calc((100cqi - 172px) / (1 + (var(--strip-length) - 1) * var(--card-spacing))));
-  }
-}
-@container (min-height:47px) {
-  .table[data-compact-landscape] .poker-field:has(.card-strip):not(:has(.play-label)) {
-    grid-template:none; column-gap:2px;
-  }
-  .table[data-compact-landscape] .poker-field:not(:has(.play-label)) > .field-caption {
-    grid-area:auto; justify-self:center; max-width:100%;
-  }
-  .table[data-compact-landscape] .poker-field:not(:has(.play-label)) > .card-strip {
-    grid-area:auto;
-    --strip-limit:min(calc((100cqb - 13px) / 1.4),calc(100cqi / (1 + (var(--strip-length) - 1) * var(--card-spacing))));
-  }
-}
 .table[data-compact-landscape]:not([data-finished]):is([data-game=holdem],[data-game=blackjack]) .actions {
   gap:2px;
 }
@@ -693,7 +670,10 @@
 }
 .table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .game-heading{column-gap:4px;flex-wrap:nowrap}
 .table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .game-name strong{font-size:16px}
-.table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .multiplier{grid-area:penalty}
+.table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .multiplier{grid-area:penalty;justify-self:end}
+.table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .table-tools{
+  position:absolute;top:10px;inset-inline-end:var(--mm-table-trailing,10px);
+}
 .table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .opponents{
   align-self:end;
   width:min(calc(100% - var(--sevens-header-clearance,46px)),calc(var(--opponent-count) * 148px));
@@ -707,7 +687,9 @@
 .table[data-game="sevens"][data-sevens-landscape]:not([data-finished]):has(.action-row) .hand-area{
   grid-area:hand;
   padding-block:4px 0;
+  pointer-events:none;
 }
+.table[data-game="sevens"][data-sevens-landscape] .hand .card{pointer-events:auto}
 .table[data-game="sevens"][data-sevens-landscape]:not([data-finished]) .action-row .action{
   grid-area:hand;
   place-self:center;
@@ -765,3 +747,164 @@
 @media(hover:hover){.table .action-row button:enabled:hover{filter:brightness(1.13);transform:translateY(-1px)}}
 .table .action-row button:enabled:active{transform:scale(.94);filter:brightness(.98)}
 @media(prefers-reduced-motion:reduce){.shuffle-sequence{display:none}.table .action-row button{transition:none}}
+
+.table{
+  --table-content-edge:var(--edge);
+  --side-leading:max(0px,calc(var(--mm-table-score-leading,var(--mm-table-leading,0px)) - var(--table-content-edge)));
+  --side-trailing:max(0px,calc(var(--mm-table-score-trailing,var(--mm-table-trailing,0px)) - var(--table-content-edge)));
+}
+.table[data-tight]{--table-content-edge:9px}
+.table:not([data-game=sevens][data-sevens-landscape]) .game-name,
+.table[data-narrow] .game-heading{margin-inline-start:var(--side-leading)}
+.table:not([data-game=sevens][data-sevens-landscape]) .table-tools{margin-inline-end:var(--side-trailing)}
+.table:not([data-narrow],[data-game=sevens][data-sevens-landscape]) .multiplier{margin-inline-end:var(--side-trailing)}
+.table[data-narrow]{padding-block-start:max(8px,var(--mm-table-rp-score-offset,0px))}
+@media (max-width:374px) and (orientation:portrait){
+  .table[data-narrow]{
+    --side-leading:0px;
+    --side-trailing:0px;
+    padding-block-start:max(8px,var(--mm-table-hud-height,0px),var(--mm-table-rp-score-offset,0px));
+  }
+}
+.table[data-game=sevens][data-sevens-landscape]{
+  padding-block-start:max(var(--table-content-edge),var(--mm-table-hud-clearance,0px),var(--mm-table-hud-height,0px));
+}
+
+/* Integrated desks keep native card artwork and feed their headings to the shared HUD. */
+:host([data-room-hud]) .table .scorebar .game-name,
+:host([data-room-hud]) .table .scorebar .multiplier{display:none}
+:host([data-room-hud]) .table .scorebar{
+  width:100%;margin:0;padding:0;min-height:32px;display:flex;align-items:center;justify-content:center;
+}
+:host([data-room-hud]) .table .scorebar .table-stats{display:flex;justify-content:center}
+:host([data-room-hud]) .table[data-narrow] .scorebar:has(.bottom){padding-top:38px}
+:host([data-room-hud]) .table[data-narrow] .scorebar{min-height:38px}
+:host([data-room-hud]) .table[data-game=sevens][data-sevens-landscape]{padding-block-start:44px}
+:host([data-room-hud]) .table[data-game=sevens][data-sevens-landscape] .scorebar{display:contents}
+:host([data-room-hud]) .table[data-game=sevens][data-sevens-landscape] .table-stats{display:none}
+:host([data-room-hud]) .table[data-game=sevens][data-sevens-landscape] .play-space{margin-block-start:0}
+:host([data-room-hud]) .table .seat{
+  gap:5px;border-radius:999px;padding:3px 8px 3px 5px;border:1px solid rgba(164,206,186,.28);
+  color:#e8f1ec;background:rgba(7,20,22,.78);box-shadow:inset 0 1px 0 #eaffec13;
+}
+:host([data-room-hud]) .table .seat[data-turn],
+:host([data-room-hud]) .table[data-game=sevens] .opponents .seat[data-turn]{
+  background:rgba(7,20,22,.78);border-color:rgba(164,206,186,.28);box-shadow:inset 0 1px 0 #eaffec13;
+}
+:host([data-room-hud]) .table .seat .avatar{
+  width:22px;height:22px;min-width:22px;border-radius:50%;display:grid;place-items:center;
+  padding:0;font:700 12px/1 system-ui,sans-serif;box-shadow:none;
+  color:#c4e4da;background:#1e3e3edc;border:1px solid #9ac6b06b;
+}
+:host([data-room-hud]) .table .seat[data-gold-seat] .avatar{background:#614321df;border-color:#eec272bf;color:#fae0a2}
+:host([data-room-hud]) .table .opponents .seat.right{flex-direction:row-reverse;text-align:end;padding-inline:8px 5px}
+:host([data-room-hud]) .table .opponents .seat.right .seat-meta{justify-content:flex-end}
+:host([data-room-hud]) .table .opponents .seat-info{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0}
+:host([data-room-hud]) .table .opponents .seat.right .seat-info{align-items:flex-end}
+:host([data-room-hud]) .table .seat-info strong{font:550 11px/1.2 system-ui,sans-serif;color:#e8f1ec}
+:host([data-room-hud]) .table .seat-meta{font:500 10px/1.15 system-ui,sans-serif;color:#abc4b9}
+:host([data-room-hud]) .table .seat-meta .role{border-radius:4px;border:0;padding:1px 4px;color:#a0e4c0;background:#48866c55}
+:host([data-room-hud]) .table .seat-meta .role.gold{color:#f8d488;background:#c488344d}
+:host([data-room-hud]) .table .own-row .seat{padding:3px 8px 3px 5px;min-height:24px}
+:host([data-room-hud]) .table .own-row .avatar{width:18px;height:18px;min-width:18px}
+:host([data-room-hud]) .table .own-row .seat-info{display:flex;align-items:center;gap:5px}
+:host([data-room-hud]) .table .own-row .hand-meta{color:#b0ccc2;font:500 10.5px/1.2 system-ui,sans-serif}
+:host([data-room-hud]) .table[data-narrow] .opponents .seat{gap:3px;padding-inline:4px}
+:host([data-room-hud]) .table[data-narrow] .opponents .seat .avatar{width:18px;height:18px;min-width:18px}
+
+:host([data-room-hud]) .table .own-row{position:relative;z-index:2;pointer-events:none}
+/* A contained table anchors the seat even when the hand changes row count. */
+:host([data-room-hud]) .table{contain:layout}
+:host([data-room-hud]) .table .own-row[data-self]{min-height:24px;justify-content:flex-end}
+:host([data-room-hud]) .table .own-row[data-self] .seat.self{
+  position:fixed;left:10px;bottom:8px;width:max-content;max-width:calc(100% - 20px);pointer-events:none;
+}
+:host([data-room-hud]) .table .own-row[data-self] .seat-info{flex-wrap:nowrap}
+:host([data-room-hud]) .table[data-game=sevens][data-compact-landscape]:not([data-finished]):has(.action-row) .turn-status{justify-self:end}
+:host([data-room-hud]) .table .opponents .seat-meta{flex-flow:row nowrap}
+:host([data-room-hud]) .table .opponents .seat{width:max-content;min-width:0;height:auto;min-height:30px}
+:host([data-room-hud]) .table .opponents .seat-info{overflow:hidden}
+:host([data-room-hud]) .table .opponents .seat-meta{max-width:100%}
+:host([data-room-hud]) .table[data-compact-landscape]:is([data-game=landlord],[data-game=fast]){padding-top:42px;grid-template-columns:minmax(94px,16%) minmax(0,1fr) minmax(94px,16%) minmax(164px,31%)}
+:host([data-room-hud]) .table .opponents .seat{padding:4px 10px 4px 7px;gap:7px}
+:host([data-room-hud]) .table .opponents .seat.right{padding-inline:10px 7px}
+:host([data-room-hud]) .table .opponents .seat .avatar{width:24px;height:24px;min-width:24px}
+:host([data-room-hud]) .table .opponents .seat-info strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:host([data-room-hud]) .table[data-narrow] .opponents[data-count="3"] .seat{gap:3px;padding-inline:5px}
+:host([data-room-hud]) .table[data-narrow] .opponents[data-count="3"] .seat .avatar{width:18px;height:18px;min-width:18px}
+
+:host([data-room-hud]) .table .seat[data-turn] .avatar{
+  border-color:#ffe5a1;box-shadow:0 0 0 1px #f3d48b99,0 0 9px 2px #efc35e80;
+}
+/* The integrated HUD owns the sides of the top row, so opponents can use the full row beneath it. */
+:host([data-room-hud]) .table[data-game=sevens][data-sevens-landscape]:not([data-finished]):has(.action-row) .opponents{
+  grid-column:1/-1;grid-row:1;width:min(100%,calc(var(--opponent-count) * 148px));
+}
+:host([data-room-hud]) .table[data-game=sevens] .opponents .seat{max-width:100%}
+:host([data-room-hud]) .table[data-game=sevens] .opponents .seat.left{order:-1}
+:host([data-room-hud]) .table[data-game=sevens] .opponents .seat.right{order:1}
+
+.table .chip-hands .card-strip {
+  --strip-card:var(--player-hand-face);
+  --strip-step:min(var(--player-hand-step),calc((var(--strip-span) - var(--strip-face)) / max(1,var(--strip-length) - 1)));
+}
+.table .poker-field > .card-strip {
+  --strip-card:var(--player-hand-face);
+  --strip-limit:max(13px,calc((100cqb - 43px) / 1.4));
+}
+.table .poker-field:not(:has(.play-label)) > .card-strip {
+  --strip-limit:max(13px,calc((100cqb - 20px) / 1.4));
+}
+
+/* Align the bottom of the cards with the centre of the fixed player badge. */
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) {
+  grid-template:"header" auto "field" minmax(0,1fr) "actions" auto "hand" auto / minmax(0,1fr);
+  padding-block-end:20px;
+}
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .scorebar{grid-area:header}
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .play-space{grid-area:field}
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .actions{grid-area:actions}
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .hand-area{
+  grid-area:hand;align-self:end;padding-block:0;
+}
+:host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .own-row{
+  grid-area:hand;align-self:end;justify-content:flex-end;margin:0;
+}
+:host([data-room-hud]) .table[data-landscape] .chip-hand{padding-block:0}
+:host([data-room-hud]) .table[data-landscape] .chip-hand > span{grid-row:1}
+
+@container (max-height:112px) {
+  .table[data-landscape]:not([data-finished]) .poker-field:has(.card-strip) {
+    grid-template:"caption cards status" auto / auto auto auto; column-gap:6px;
+  }
+  .table[data-landscape] .poker-field > .field-caption {
+    grid-area:caption; justify-self:end; max-width:96px;
+  }
+  .table[data-landscape] .poker-field > .play-label {
+    grid-area:status; justify-self:start; max-width:64px;
+  }
+  .table[data-landscape] .poker-field > .card-strip,
+  .table[data-landscape] .poker-field:not(:has(.play-label)) > .card-strip {
+    grid-area:cards;
+    --strip-inline-reserve:172px;
+    --strip-limit:max(13px,calc((100cqb - 2px) / 1.4));
+  }
+}
+
+@media (orientation:landscape) and (max-height:315px) {
+  :host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) {
+    grid-template:"header header header" auto "field field field" minmax(0,1fr) "actions hand notice" auto / minmax(0,1fr) minmax(0,25%) minmax(0,1fr);
+  }
+  :host([data-room-hud]) .table[data-landscape]:is([data-game=holdem],[data-game=blackjack]):not([data-finished]) .own-row{grid-area:notice}
+  :host([data-room-hud]) .table[data-landscape][data-game=blackjack]:has(.chip-hands[data-split]) {
+    grid-template-columns:minmax(112px,1fr) minmax(0,61%) minmax(0,1fr);
+  }
+}
+
+@media(max-width:600px) and (orientation:portrait){
+  :host([data-room-hud]) .table:not([data-finished]){
+    padding-block-start:var(--mm-desk-content-start);grid-template-rows:minmax(0,1fr) auto auto auto;
+  }
+  :host([data-room-hud]) .table:not([data-finished]) .scorebar{display:none}
+  :host([data-room-hud]) .table .opponents[data-count="2"] .seat{justify-self:center}
+}

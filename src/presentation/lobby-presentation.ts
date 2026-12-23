@@ -29,7 +29,8 @@ type Hub = {
 };
 type Host = Window & typeof globalThis & {__MieMieHub?: Hub};
 type Connection = {hub: Hub; source?: Source; suspend?(): void};
-type Route = {kind: 'surface' | 'native'; close(): unknown; origin?(): HTMLElement | null};
+type Route = {close(): unknown; origin?(): HTMLElement | null} &
+  ({kind: 'native'} | {kind: 'surface'; lease: Lease});
 const stopKey = 'miemie_multiplayer_lobby_hub_stopped_v1';
 const foregroundSelector = '#miemie-hub-shell[data-hub-foreground="true"]';
 
@@ -49,7 +50,8 @@ export function startLobbyPresentation({
   let route: Route | undefined;
   let standalone: NativeLauncher | undefined;
   let connection: Connection | undefined;
-  let queue = Promise.resolve();
+  let queue = host.Promise.resolve();
+  let withdrawing: Promise<void> | undefined;
   const retired = new WeakSet<Hub>();
 
   function currentHub() {
@@ -57,24 +59,28 @@ export function startLobbyPresentation({
     return hub?.apiVersion === manifest.apiVersion && typeof hub.extensions?.provide === 'function' && !retired.has(hub) ? hub : undefined;
   }
   function syncForeground() {
-    const next = !!doc.querySelector(foregroundSelector);
+    const foreground = doc.querySelector<HTMLElement>(foregroundSelector);
+    const next = foreground !== null;
+    hideMainOrb(nativeWindow, foreground);
     if (hubForeground === next) return;
     hubForeground = next;
     if (next && route?.kind === 'native') {
       resetLayers();
       nativeWindow?.release();
     }
-    hideMainOrb(nativeWindow, next);
     onChange();
   }
-  // Hub's foreground takes precedence over independent windows promoted to the browser top layer.
-  function hideMainOrb(launcher: NativeLauncher | undefined, hidden: boolean) {
+  // The sidebar surface can cover the shortcut at its existing position.
+  function hideMainOrb(launcher: NativeLauncher | undefined, foreground: HTMLElement | null) {
     const orb = launcher?.getOrigin();
-    if (orb) orb.hidden = hidden;
+    const hidden = foreground !== null && foreground.dataset.surfaceOrigin !== 'sidebar';
+    if (orb && orb.hidden !== hidden) orb.hidden = hidden;
   }
   const observer = new host.MutationObserver(records => {
     syncForeground();
-    if (route?.kind === 'surface' && panel.hidden && records.some(record => record.target === panel)) {
+    // A previous native window may have just hidden this same node. Its
+    // queued mutation must not discard the new Hub route during takeover.
+    if (route?.kind === 'surface' && !route.lease.isCurrent() && panel.hidden && records.some(record => record.target === panel)) {
       route = undefined;
       resetLayers();
       onChange();
@@ -84,15 +90,16 @@ export function startLobbyPresentation({
     observer.disconnect();
     observer.observe(panel, {attributes: true, attributeFilter: ['hidden']});
     const shell = doc.getElementById('miemie-hub-shell');
-    if (shell) observer.observe(shell, {attributes: true, attributeFilter: ['data-hub-foreground']});
+    if (shell) observer.observe(shell, {attributes: true, attributeFilter: ['data-hub-foreground', 'data-surface-origin']});
     syncForeground();
   }
 
   let nativeWindow: NativeLauncher | undefined;
   function createMainLauncher(mode: 'standalone' | 'native', open: () => unknown) {
-    const launcher = createMultiplayerLobbyNativeLauncher({host, icon, mode, appearance, open, requestBack: back, onError});
+    // A fresh Lobby dock starts lower on the right so it can coexist with the preset manager.
+    const launcher = createMultiplayerLobbyNativeLauncher({host, icon, mode, appearance, open, requestBack: back, defaultRatio:.84, onError});
     launcher.getOrigin()!.dataset.lobbyMain = '';
-    hideMainOrb(launcher, hubForeground);
+    hideMainOrb(launcher, doc.querySelector<HTMLElement>(foregroundSelector));
     return launcher;
   }
   function setActive(value: boolean) {
@@ -207,7 +214,7 @@ export function startLobbyPresentation({
           if (panel.parentElement === doc.body && doc.getElementById('miemie-hub-shell')?.parentElement === doc.documentElement) {
             doc.documentElement.append(panel);
           }
-          route = {kind: 'surface', close: () => valid() && lease.isCurrent() && api.closePanel(lease)};
+          route = {kind: 'surface', lease, close: () => valid() && lease.isCurrent() && api.closePanel(lease)};
           panel.dataset.presentation = 'hub';
           return Promise.resolve(api.showPanel(lease)).then(opened => {if(valid()&&lease.isCurrent())onChange();return opened;});
         },
@@ -227,13 +234,21 @@ export function startLobbyPresentation({
       }
     }, onError);
   }
+  function withdraw(old: Connection) {
+    old.suspend?.();
+    connection = undefined;
+    const release = old.source?.release() ?? host.Promise.resolve();
+    // The source and both promises belong to the top window, which survives
+    // removal of the script iframe. Don't queue revocation in that iframe.
+    withdrawing = host.__MieMieHub === old.hub ? release
+      : host.Promise.all([release, old.hub.whenDisposed]).then(() => undefined);
+    return withdrawing;
+  }
   async function reconcile() {
     const old = connection;
     if (old && (stopped || old.hub !== currentHub())) {
-      old.suspend?.();
-      connection = undefined;
-        try {await old.source?.release();}
-      finally {if (host.__MieMieHub !== old.hub) await old.hub.whenDisposed;}
+      await withdraw(old);
+      withdrawing = undefined;
     }
     if (stopped) return;
     const hub = currentHub();
@@ -274,15 +289,15 @@ export function startLobbyPresentation({
     canUseTools: () => active && !hubForeground,
     isActive: () => active && !stopped,
     dispose() {
-      if (stopped) return queue;
+      if (stopped) return withdrawing ?? host.Promise.resolve();
       stopped = true;
       observer.disconnect();
       host.removeEventListener('miemie:hub-ready', ready);
       host.removeEventListener('miemie:hub-disposed', gone);
       standalone?.dispose();
       standalone = undefined;
-      connection?.suspend?.();
-      return schedule();
+      if (connection) withdraw(connection);
+      return withdrawing ?? host.Promise.resolve();
     },
   };
 }

@@ -7,7 +7,7 @@ import { createNativeFloatingPresentation, type NativeBounds, type NativePresent
 import { MULTIPLAYER_LOBBY_DOCK_KEY, MULTIPLAYER_LOBBY_PRODUCT } from './product-identity';
 import { nativeLauncherStyles } from './presentation-styles';
 import { createIcon } from './icons';
-import { createLauncherAppearance, LAUNCHER_HOLD_MS, type LauncherAppearance } from './launcher-appearance';
+import { createLauncherAppearance, LAUNCHER_BASE_SIZE, LAUNCHER_HOLD_MS, type LauncherAppearance } from './launcher-appearance';
 import { raiseNativeWindow, releaseNativeWindow } from './window-layer';
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const peekDistance = (size: number) => Math.min(12, size * .18);
@@ -18,7 +18,7 @@ export type NativeLauncher = {
   setActive(active: boolean): void; highlight(): void; moveToCenter(x: number, y: number): void;
   show(panel: HTMLElement, isCurrent?: () => boolean): Promise<boolean>; close(panel: HTMLElement, isCurrent?: () => boolean): Promise<boolean>; release(): void; dispose(): void;
 };
-export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'standalone', appearance = createLauncherAppearance(host), open, requestBack, product = MULTIPLAYER_LOBBY_PRODUCT, dockKey = MULTIPLAYER_LOBBY_DOCK_KEY, defaultRatio = .6, baseSize = 64, freeMove = false, canReposition = () => true, panelPosition, onError = () => {} }: {
+export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'standalone', appearance = createLauncherAppearance(host), open, requestBack, product = MULTIPLAYER_LOBBY_PRODUCT, dockKey = MULTIPLAYER_LOBBY_DOCK_KEY, defaultRatio = .6, baseSize = LAUNCHER_BASE_SIZE, freeMove = false, canReposition = () => true, panelPosition, onError = () => {} }: {
   product?: {name:string;launcherName:string}; dockKey?:string; defaultRatio?:number; baseSize?:number; freeMove?:boolean;
   panelPosition?:()=>{left:number;top:number}|undefined;
   canReposition?:()=>boolean;
@@ -71,16 +71,14 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
   };
   let drag: Drag | null = null, suppress = false, disposed = false, queue: Promise<unknown> = Promise.resolve();
   let pullReturn: Animation | null = null, orbReturn: Animation | null = null, peekTimer = 0;
-  let pending: { opening:boolean; task:Promise<boolean> } | null = null, activePanel:HTMLElement | null = null, followFrame = 0;
-  const raf = host.requestAnimationFrame?.bind(host) || ((fn:FrameRequestCallback) => host.setTimeout(fn,16));
-  const caf = host.cancelAnimationFrame?.bind(host) || host.clearTimeout.bind(host);
+  let pending: { opening:boolean; task:Promise<boolean> } | null = null, activePanel:HTMLElement | null = null;
   const presentation = createNativeFloatingPresentation(host,orb,bounds,panelPosition,freeMove);
   let epoch=0,ownedPanel:HTMLElement|null=null,savedStyles:[string,string,string][]=[];
   const ownedFields=['position','left','top','right','bottom','transform','width','height','max-height','transform-origin'];
   function retain(panel:HTMLElement){if(ownedPanel===panel)return;ownedPanel=panel;savedStyles=ownedFields.map(k=>[k,panel.style.getPropertyValue?.(k)||'',panel.style.getPropertyPriority?.(k)||'']);}
   function release(){
     ++epoch;pending=null;queue=Promise.resolve();resetGesture();
-    presentation.release();if(followFrame)caf(followFrame);followFrame=0;
+    presentation.release();
     if(ownedPanel){ownedPanel.hidden=true;ownedPanel.inert=true;ownedPanel.dataset.surfaceState='closed';releaseNativeWindow(ownedPanel,orb);for(const[k,v,p]of savedStyles){if(v)ownedPanel.style.setProperty(k,v,p);else ownedPanel.style.removeProperty(k);}}
     ownedPanel=null;savedStyles=[];activePanel=null;place();
   }
@@ -135,8 +133,6 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
       orb.removeAttribute('aria-description');
     }
   }
-  function follow() { if (!followFrame) followFrame = raf(() => { followFrame = 0; presentation.follow(); }); }
-  function settlePosition() { if (followFrame) caf(followFrame); followFrame = 0; presentation.follow(); }
   function cancelPointer() {
     const old = drag; drag = null;
     if (old) {
@@ -158,13 +154,12 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
     pullArt?.shape.removeAttribute('data-ready');
   }
   function resetGesture() { cancelPointer(); clearPull(); clearPeek(); delete orb.dataset.mlHover; suppress = true; }
-  function resize() { resetGesture(); presentation.cancel(); place(); presentation.follow(); }
-  const unsubscribeAppearance = appearance.subscribe(() => { resetGesture(); place(); if (activePanel?.dataset.surfaceState === 'open') settlePosition(); });
+  function resize() { resetGesture(); presentation.cancel(); place(); presentation.fitViewport(); }
+  const unsubscribeAppearance = appearance.subscribe(() => { resetGesture(); place(); });
   function openFromOrb() { return Promise.resolve().then(() => !disposed && open()).catch(onError); }
   function moveTo(gesture: Drag, x: number, y: number) {
     gesture.leftNow = x; gesture.topNow = y;
     Object.assign(orb.style, {left:`${x}px`, top:`${y}px`});
-    follow();
   }
   function moveGrabbed(gesture: Drag, x: number, y: number) {
     const v = gesture.view, radius = gesture.bounds.size / 2;
@@ -256,9 +251,9 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
       orb.dataset.mlPeek = '';
       peekTimer = host.setTimeout(clearPeek,640);
     } else if (old.moved) saveDock(old.leftNow,old.topNow,old.bounds,old.view);
-    if (suppress) { place(); if (old.mode !== 'pull' && old.mode !== 'hold') settlePosition(); }
+    if (suppress) place();
   }
-  function abort(e:PointerEvent) { if (!drag || drag.id !== e.pointerId) return; resetGesture(); place(); settlePosition(); }
+  function abort(e:PointerEvent) { if (!drag || drag.id !== e.pointerId) return; resetGesture(); place(); }
   function enter(e:PointerEvent) { if (isTucked() && !activePanel && e.pointerType === 'mouse') orb.dataset.mlHover = ''; }
   function leave(e:PointerEvent) { if (e.pointerType === 'mouse') delete orb.dataset.mlHover; }
   function contextMenu(e:Event) { if (isTucked()) e.preventDefault(); }
@@ -294,11 +289,7 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
       if (opening) { cancelOrbReturn(); clearPeek(); delete orb.dataset.mlHover; place(); }
       if (opening) raiseNativeWindow(panel,orb);
       const returnDock = !opening && isTucked() ? dockPosition(bounds(),true) : undefined;
-      if (returnDock) {
-        resetGesture();
-        if (followFrame) caf(followFrame);
-        followFrame = 0;
-      }
+      if (returnDock) resetGesture();
       try { await presentation.run(panel,opening,returnDock); }
       catch (error) { presentation.cancel(); onError(error); }
       if (!valid()) return false;
@@ -323,11 +314,10 @@ export function createMultiplayerLobbyNativeLauncher({ host, icon, mode = 'stand
       const b = bounds();
       saveDock(x-b.size/2,y-b.size/2,b);
       place();
-      settlePosition();
     },
     show:(panel,current) => transition(panel,true,current), close:(panel,current) => transition(panel,false,current), release,
     dispose() {
-      if (disposed) return; release(); disposed = true; cancelPointer(); presentation.dispose(); if (followFrame) caf(followFrame); followFrame = 0;
+      if (disposed) return; release(); disposed = true; cancelPointer(); presentation.dispose();
       // Only this handle's owned transitions may change hidden/inert.
       if (activePanel) { activePanel.hidden = true; activePanel.inert = true; }
       for (const [name,fn] of Object.entries(listeners)) orb.removeEventListener(name,fn);

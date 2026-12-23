@@ -1,8 +1,6 @@
-import {GenerationError,providerFailure,providerFields} from './generation-errors.mjs';
+import {GenerationError,httpStatus,providerFailure,providerFields} from './generation-errors.mjs';
 
 const route='/api/backends/chat-completions/generate';
-const maxReplyChars=500000;
-const maxEventChars=4*1024*1024;
 const streamUnavailable=()=>new GenerationError('流式接收失败','模型接口的流式回复未完整结束，本轮行动已保留。');
 
 export function roundStreamEnabled(preference,data){
@@ -41,11 +39,12 @@ const normalizedReason=reason=>{
 async function collect(response,onEvent){
  if(!response.body)throw streamUnavailable();
  const reader=response.body.getReader(),decoder=new TextDecoder();
- let lineBuffer='',cr='',eventLines=[],eventChars=0,text='',finished=false,doneMarker=false,terminal,usage;
- let mode='',prefix='',json='';
+ const replyParts=[],jsonParts=[];
+ let lineBuffer='',cr='',eventLines=[],finished=false,doneMarker=false,terminal,usage;
+ let mode='',prefix='';
  function event(){
   const value=eventLines.join('\n');
-  eventLines=[];eventChars=0;
+  eventLines=[];
   if(!value)return;
   onEvent();
   if(value.trim()==='[DONE]'){finished=true;doneMarker=true;return;}
@@ -59,57 +58,50 @@ async function collect(response,onEvent){
   const failure=providerFailure(fields);
   if(failure)throw failure;
   if(reason||['message_stop','message-end'].includes(frame.type))finished=true;
-  text+=chunkText(frame);
-  if(text.length>maxReplyChars)throw new GenerationError('回合回复过长','模型回复超过联机回合可写入的长度。');
+  const text=chunkText(frame);
+  if(text)replyParts.push(text);
   if(frame.usage||frame.usageMetadata)usage=frame.usage??frame.usageMetadata;
  }
- function feed(chunk){
+ function feed(chunk,atEnd){
   let clean=cr+chunk;
-  cr=clean.endsWith('\r')?'\r':'';
+  cr=!atEnd&&clean.endsWith('\r')?'\r':'';
   if(cr)clean=clean.slice(0,-1);
   const lines=(lineBuffer+clean.replace(/\r\n|\r/g,'\n')).split('\n');
   lineBuffer=lines.pop();
-  if(lineBuffer.length>maxEventChars)throw streamUnavailable();
   for(const line of lines){
    if(line===''){
     event();
     if(doneMarker)break;
    }else if(line.startsWith('data:')){
-    eventChars+=line.length;
-    if(eventChars>maxEventChars)throw streamUnavailable();
     eventLines.push(line.slice(5).replace(/^ /,''));
    }
   }
  }
- function receive(chunk){
+ function receive(chunk,atEnd=false){
   if(!mode){
    prefix+=chunk;
    const initial=prefix.trimStart()[0];
-   if(!initial){
-    if(prefix.length>maxEventChars)throw streamUnavailable();
-    return;
-   }
+   if(!initial)return;
    mode=initial==='{'||initial==='['?'JSON':'SSE';
    chunk=prefix;prefix='';
   }
-  if(mode==='JSON'){
-   json+=chunk;
-   if(json.length>maxEventChars)throw streamUnavailable();
-  }else feed(chunk);
+  if(mode==='JSON')jsonParts.push(chunk);
+  else feed(chunk,atEnd);
  }
  try{
   while(!doneMarker){
    const next=await reader.read();
    if(next.done){
-    receive(decoder.decode());
-    if(mode==='SSE')feed('\n\n');
+    receive(decoder.decode(),true);
     break;
    }
    receive(decoder.decode(next.value,{stream:true}));
   }
-  if(mode==='JSON')return {mode,body:JSON.parse(json)};
-  if(!finished)throw streamUnavailable();
-  return {mode,body:{choices:[{index:0,message:{role:'assistant',content:text},finish_reason:terminal??'stop'}],
+  if(mode==='JSON')return {mode,body:JSON.parse(jsonParts.join(''))};
+  const text=replyParts.join('');
+  // A clean EOF can end complete events. Never invent an event delimiter for a partial frame.
+  if(!doneMarker&&(lineBuffer||eventLines.length||!finished&&!text.trim()))throw streamUnavailable();
+  return {mode,body:{choices:[{index:0,message:{role:'assistant',content:text},finish_reason:terminal??(finished?'stop':null)}],
    ...(usage?{usage}:{})}};
  }catch(error){
   if(error instanceof GenerationError||error?.name==='AbortError')throw error;
@@ -135,6 +127,7 @@ export function captureRoundResponse(host,request,{isCurrent,diagnostic}){
   };
   matched=true;
   check();
+  if(request.validateToolProjection&&!request.validateToolProjection())throw new DOMException('联机请求已取消','AbortError');
   const transport={流式:request.payload.stream===true,收到响应头毫秒:null,首个流式事件毫秒:null,完整收到:false};
   if(diagnostic)diagnostic.transport=transport;
   const started=Date.now();
@@ -149,10 +142,19 @@ export function captureRoundResponse(host,request,{isCurrent,diagnostic}){
    request.body=Promise.resolve(body);
    return new Response(JSON.stringify(body),{status:response.status,headers:{'Content-Type':'application/json'}});
   }
-  request.body=response.clone().json().then(body=>{
+  // A proxy may return HTML, or another extension may redact the error
+  // payload. Keep the HTTP status in our own diagnostic copy only.
+  request.body=response.clone().json().catch(()=>null).then(body=>{
    transport.完整收到=response.ok;
-   return body;
-  },()=>null);
+   if(response.ok||!httpStatus(response)||httpStatus(body))return body;
+   return {status:response.status,error:body?.error};
+  });
+  // A native complete-reply renderer writes directly to the current chat.
+  // Some fetch wrappers deliver the body even after Tavern aborts the request.
+  if(response.ok&&request.native){
+   await request.body;
+   check();
+  }
   return response;
  };
  host.fetch=capture;

@@ -43,3 +43,25 @@ test('限流、配置缺失和上游错误不会向客户端显示密钥',async 
  assert.equal(error.status,503);
  assert.doesNotMatch(await error.text(),/fixture-server-token/);
 });
+
+test('可选 TURN 模板按访问方生命周期等待慢凭据并响应取消',async()=>{
+ const cancel=new AbortController();
+ const req=new Request(request(),{signal:cancel.signal});
+ let requested;
+ const started=Promise.withResolvers();
+ const pending=issueTurn(req,env,async(_url,{signal})=>{
+  requested=signal;
+  started.resolve();
+  return new Promise((_ok,fail)=>signal.addEventListener('abort',()=>fail(signal.reason),{once:true}));
+ });
+ await started.promise;
+ cancel.abort();
+ assert(requested.aborted);
+ assert.equal((await pending).status,503);
+ const slow=await issueTurn(request(),env,async(_url,{signal})=>{
+  await new Promise(resolve=>setTimeout(resolve,4250));
+  signal.throwIfAborted();
+  return Response.json({iceServers:[{urls:'turns:turn.cloudflare.com:443?transport=tcp',username:'test',credential:'temp'}]});
+ });
+ assert.equal(slow.status,200);
+});

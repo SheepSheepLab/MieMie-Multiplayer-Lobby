@@ -32,3 +32,18 @@ test('取消等待立即拒绝旧回复，随后新回合可继续',async()=>{
  unregister();
  assert.equal(await processors.run('新文本',1,'new','round',[],()=>{}),'新文本');
 });
+
+test('外部处理可等待超过原时限后返回有效结果',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const processors=createRoundProcessors();
+ let finish;
+ const name='处理工具'.repeat(36);
+ processors.register({id:'slow',name,process:({defer})=>{finish=defer().complete;}});
+ const task=processors.run('原文',1,'active','round',[],()=>{});
+ await Promise.resolve();
+ t.mock.timers.tick(120001);
+ assert.equal(processors.list()[0].name,name);
+ assert.equal(processors.list()[0].state,'running');
+ finish('完整结果');
+ assert.equal(await task,'完整结果');
+});

@@ -1,6 +1,7 @@
 // The room record points to a tree of independently cached directory pages. Each directory
 // entry describes one JSON container, scalar, or segmented string at its path.
 import {fromBase64,toBase64,MAP_CHUNK_SIZE,MAP_CHUNK_WINDOW,validateMapDescriptor} from './room-map.mjs';
+import {writeDirectory,directoryDelta,applyDirectoryDelta} from './resource-directory.mjs';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder('utf-8',{fatal:true});
 const chunkChars=64*1024;
@@ -13,11 +14,82 @@ function checkPart(part){
   validateMapDescriptor(part);
   return part;
 }
+function checkRow(path,type,blocks){
+  if(!Array.isArray(path)||path.some(k=>typeof k!=='string'||forbidden.has(k))||
+    !['value','text','array','object'].includes(type)||!Array.isArray(blocks))throw Error('房间资源位置无效');
+  for(const part of blocks)checkPart(part);
+}
 
-export async function writeFiles(store,room,value,previous){
+const unsupportedSnapshot=Symbol('non-JSON resource');
+function isScalar(value){
+  const type=typeof value;
+  return value===null||type==='string'||type==='number'||type==='boolean';
+}
+function isPlainContainer(value){
+  if(value===null||typeof value!=='object')return false;
+  if(Array.isArray(value))return true;
+  const prototype=Object.getPrototypeOf(value);
+  return prototype===null||Object.getPrototypeOf(prototype)===null;
+}
+
+// Own only container structure. Long strings are immutable and can be shared.
+// Exotic values still use the original encoder and its validation.
+function snapshotOf(value,depth=0){
+  if(isScalar(value))return value;
+  if(depth>96||!isPlainContainer(value))return unsupportedSnapshot;
+  const copy=Array.isArray(value)?new Array(value.length):Object.create(null);
+  for(const name of Object.keys(value)){
+    if(forbidden.has(name))continue;
+    const property=Object.getOwnPropertyDescriptor(value,name);
+    if(!property||!Object.hasOwn(property,'value'))return unsupportedSnapshot;
+    if(property.value===undefined)continue;
+    const child=snapshotOf(property.value,depth+1);
+    if(child===unsupportedSnapshot)return unsupportedSnapshot;
+    copy[name]=child;
+  }
+  return copy;
+}
+
+function matchesSnapshot(value,snapshot){
+  if(isScalar(snapshot))return Object.is(value,snapshot);
+  if(!isPlainContainer(value)||Array.isArray(value)!==Array.isArray(snapshot)||
+    Array.isArray(value)&&value.length!==snapshot.length)return false;
+  let count=0;
+  for(const name of Object.keys(value)){
+    if(forbidden.has(name))continue;
+    const property=Object.getOwnPropertyDescriptor(value,name);
+    if(!property||!Object.hasOwn(property,'value'))return false;
+    if(property.value===undefined)continue;
+    if(!Object.hasOwn(snapshot,name)||!matchesSnapshot(property.value,snapshot[name]))return false;
+    count++;
+  }
+  return count===Object.keys(snapshot).length;
+}
+
+function blocksPresent(parts,available){
+  for(const id of parts.keys())if(!available.has(id))return false;
+  return true;
+}
+
+export async function writeFiles(store,room,value,previous,{reuseSnapshot=false,localOnly=false}={}){
   const last=compiled.get(previous),old=last?.room===room?last:null;
-  const texts=new Map(),parts=new Map(),strings=new Map(),rows=[];
   const available=await store.roomAssetHashes?.(room);
+  const previousSnapshot=old?.store===store?old.snapshot:undefined;
+  const matching=reuseSnapshot&&previousSnapshot!==undefined&&matchesSnapshot(value,previousSnapshot);
+  if(matching&&available&&blocksPresent(old.parts,available))return previous;
+  const candidate=reuseSnapshot?(matching?previousSnapshot:snapshotOf(value)):unsupportedSnapshot;
+  const snapshot=candidate===unsupportedSnapshot?undefined:candidate;
+  const texts=new Map(),parts=new Map(),strings=new Map(),rows=[];
+  const ancestors=new WeakSet();
+  let sameRows=old?.store===store&&!!available;
+  function addRow(path,kind,refs){
+    if(sameRows){
+      const prior=old.rows[rows.length];
+      sameRows=prior?.[1]===kind&&prior[0].length===path.length&&prior[2].length===refs.length
+        &&path.every((name,index)=>name===prior[0][index])&&refs.every((ref,index)=>ref===prior[2][index]);
+    }
+    rows.push([path,kind,refs]);
+  }
   async function block(text){
     let ref=texts.get(text)??old?.texts.get(text);
     if(!ref||available&&!available.has(ref.hash)){
@@ -32,23 +104,24 @@ export async function writeFiles(store,room,value,previous){
     return ref;
   }
   async function walk(value,path){
-    if(path.length>96)throw Error('房间资源嵌套过深');
     if(typeof value==='string'&&value.length>chunkChars){
       const known=strings.get(value)??old?.strings.get(value);
       if(known&&(!available||known.every(ref=>available.has(ref.hash)))){
         strings.set(value,known);
         for(const ref of known)parts.set(ref.hash,ref);
-        rows.push([path,'text',known]);return;
+        addRow(path,'text',known);return;
       }
       const refs=[];
       for(let offset=0;offset<value.length;offset+=chunkChars)
         refs.push(await block(JSON.stringify(value.slice(offset,offset+chunkChars))));
-      strings.set(value,refs);rows.push([path,'text',refs]);return;
+      strings.set(value,refs);addRow(path,'text',refs);return;
     }
     const container=value!==null&&typeof value==='object';
     const kind=container?(Array.isArray(value)?'array':'object'):'value';
     const inline=[],children=[];
     if(container){
+      if(ancestors.has(value))throw Error('房间资源包含循环引用');
+      ancestors.add(value);
       for(const name of Object.keys(value).sort()){
         if(forbidden.has(name)||value[name]===undefined)continue;
         const child=value[name];
@@ -62,38 +135,55 @@ export async function writeFiles(store,room,value,previous){
     if(container){
       for(let i=0;i<inline.length;i+=64)refs.push(await block(JSON.stringify(inline.slice(i,i+64))));
     }else refs.push(await block(JSON.stringify(value)));
-    rows.push([path,kind,refs]);
-    for(const name of children)await walk(value[name],[...path,name]);
+    addRow(path,kind,refs);
+    for(const name of children){
+      // Deep single-child containers may not have yielded when writing inline values.
+      if(!refs.length)await Promise.resolve();
+      await walk(value[name],[...path,name]);
+    }
+    if(container)ancestors.delete(value);
   }
-  await walk(value,[]);
+  await walk(snapshot===undefined?value:snapshot,[]);
+  // An identical directory can keep its existing pages only while every block is still present.
+  if(sameRows&&rows.length===old.rows.length&&blocksPresent(old.parts,available)){
+    if(snapshot!==undefined)old.snapshot=snapshot;
+    return previous;
+  }
   const bytes=[...parts.values()].reduce((n,p)=>n+p.bytes,0);
-  let pages=[],page=[],size=0;
-  async function flush(){
-    pages.push(await block('{"rows":['+page.join(',')+']}'));
-    page=[];size=0;
-  }
-  for(const entry of rows){
-    const row=JSON.stringify(entry);
-    if(page.length&&size+row.length>chunkChars)await flush();
-    page.push(row);size+=row.length;
-  }
-  await flush();
-  while(pages.length>1){
-    const parents=[];
-    for(let i=0;i<pages.length;i+=128)
-      parents.push(await block(JSON.stringify({pages:pages.slice(i,i+128)})));
-    pages=parents;
-  }
-  const root=pages[0];
+  let changedBytes=0;
+  const root=await writeDirectory(rows,async text=>{
+    const ref=await block(text);
+    if(old&&!old.parts.has(ref.hash))changedBytes+=ref.bytes;
+    return ref;
+  });
   const wire={descriptor:{format:3,hash:root.hash,bytes,root}};
-  compiled.set(wire,{room,texts,parts,strings});
+  // Retain only the immediate predecessor's rows. Neither the previous wire
+  // nor its resources are kept alive, and no delta is written to storage.
+  const base=!localOnly&&old?.store===store&&changedBytes&&previous.descriptor.hash!==root.hash
+    ?{hash:previous.descriptor.hash,rows:old.rows,changedBytes}:null;
+  compiled.set(wire,{room,store,rows,texts,parts,strings,snapshot,base});
   return wire;
 }
 
 export async function serveFileWindow(store,room,wire,conn,msg){
-  const ref=compiled.get(wire)?.parts.get(msg.hash);
-  if(msg.map!==wire.descriptor.hash||!ref||!Number.isSafeInteger(msg.start)||msg.start<0||
+  const source=compiled.get(wire),ref=source?.parts.get(msg.hash);
+  if(!source||source.room!==room||source.store!==store||msg.map!==wire.descriptor.hash||!ref||!Number.isSafeInteger(msg.start)||msg.start<0||
     msg.start%MAP_CHUNK_WINDOW||typeof msg.transferId!=='string'||msg.transferId.length>40)return;
+  const {base}=source;
+  if(!msg.start&&msg.hash===msg.map&&base&&msg.directoryBase===base.hash){
+    if(base.rows){
+      // One optional response in place of the root window. A large edit or
+      // an unavailable base uses the existing chunk transfer on this request.
+      const budget=Math.min(MAP_CHUNK_SIZE,base.changedBytes-base.hash.length);
+      try{base.data=directoryDelta(base.rows,source.rows,budget);}
+      catch{base.data=null;}
+      base.rows=null;
+    }
+    if(base.data){
+      conn.send({type:'asset-directory',hash:msg.hash,base:base.hash,transferId:msg.transferId,data:base.data});
+      return;
+    }
+  }
   const stride=MAP_CHUNK_SIZE*3/4;
   if(msg.start*stride>=ref.bytes)return;
   const bytes=await store.get(key(room,msg.hash));
@@ -102,11 +192,45 @@ export async function serveFileWindow(store,room,wire,conn,msg){
     conn.send({type:'asset-chunk',hash:msg.hash,transferId:msg.transferId,index:i,data:toBase64(bytes.subarray(i*stride,(i+1)*stride))});
 }
 
-export async function readFiles(store,room,descriptor,{fetch,current=()=>true,progress=()=>{},channel='map'}={}){
+// Regenerate the ordinary format-3 pages off to the side. Nothing is cached
+// until the root matches the descriptor from the authenticated room state.
+async function restoreDirectory(previous,message,root,guard){
+  if(message?.base!==previous.hash||message.hash!==root.hash||typeof message.data!=='string'||
+    message.data.length>MAP_CHUNK_SIZE)return null;
+  const rows=applyDirectoryDelta(previous.rows,message.data,checkRow);
+  const pages=new Map();
+  const rebuilt=await writeDirectory(rows,async text=>{
+    guard();
+    const bytes=encoder.encode(text),id=await hash(bytes);
+    pages.set(id,bytes);
+    return {hash:id,bytes:bytes.length};
+  },previous);
+  return rebuilt.hash===root.hash&&rebuilt.bytes===root.bytes&&pages.has(root.hash)?pages:null;
+}
+
+export async function readFiles(store,room,descriptor,{fetch,current=()=>true,progress=()=>{},channel='map',serve}={}){
   const cache=restored.get(store)?.get(channel), previous=cache?.room===room?cache:null;
   const available=await store.roomAssetHashes?.(room);
-  const values=new Map(), rows=[], pages=new Set(), refs=new Map();
+  const values=new Map(), rows=[], pages=new Map(), refs=new Map(), leaves=new Map();
   const guard=()=>{if(!current())throw Error('房间资源已切换');};
+  let staged;
+  async function download(ref,onChunk){
+    const base=ref===descriptor.root&&previous?.hash!==descriptor.hash?previous?.hash:undefined;
+    let result=await fetch(ref,onChunk,base);
+    guard();
+    if(base&&result?.type==='asset-directory'){
+      try{staged=await restoreDirectory(previous,result,ref,guard);}
+      catch{staged=null;}
+      guard();
+      if(staged)return staged.get(ref.hash);
+      // Invalid hint: request the original page once, without advertising
+      // a base. Transport errors, cancellation and failed full hashes surface.
+      result=await fetch(ref,onChunk);
+    }
+    const bytes=fromBase64(result);
+    if(bytes.length!==ref.bytes||await hash(bytes)!==ref.hash)throw Error('房间资源校验失败');
+    return bytes;
+  }
   async function read(ref,onChunk){
     checkPart(ref);guard();
     if(values.has(ref.hash))return values.get(ref.hash);
@@ -114,11 +238,13 @@ export async function readFiles(store,room,descriptor,{fetch,current=()=>true,pr
       const value=previous.values.get(ref.hash);values.set(ref.hash,value);return value;
     }
     const k=key(room,ref.hash);
-    let bytes=await store.get(k);
-    if(!isBytes(bytes)||bytes.length!==ref.bytes||await hash(bytes)!==ref.hash){
+    const rebuilt=staged?.get(ref.hash);
+    let bytes=rebuilt??await store.get(k);
+    if(rebuilt||!isBytes(bytes)||bytes.length!==ref.bytes||await hash(bytes)!==ref.hash){
       if(!fetch)throw Error('本地房间资源缺失，请重新连接房主');
-      bytes=fromBase64(await fetch(ref,onChunk));
-      if(bytes.length!==ref.bytes||await hash(bytes)!==ref.hash)throw Error('房间资源校验失败');
+      // A cached key can be stale or corrupt. Count the replacement only once.
+      if(onChunk&&!missing.has(ref.hash)){missing.add(ref.hash);existing-=ref.bytes;notify(0);}
+      bytes=rebuilt??await download(ref,onChunk);
       guard();await store.put(k,bytes);available?.add(ref.hash);
     }
     const v=JSON.parse(decoder.decode(bytes));values.set(ref.hash,v);return v;
@@ -128,20 +254,22 @@ export async function readFiles(store,room,descriptor,{fetch,current=()=>true,pr
   while(pending.length){
     const page=pending.pop();
     if(pages.has(page.hash))throw Error('房间清单循环引用');
-    pages.add(page.hash);
+    pages.set(page.hash,page);
     const data=await read(page);
     if(Array.isArray(data.pages)){
       if(!data.pages.length||data.pages.length>128)throw Error('房间目录页无效');
       pending.push(...data.pages.slice().reverse());continue;
     }
     if(!Array.isArray(data.rows)||!data.rows.length)throw Error('房间清单无效');
-    for(const [path,type,blocks] of data.rows){
-      if(!Array.isArray(path)||path.length>96||path.some(k=>typeof k!=='string'||forbidden.has(k))||
-        !['value','text','array','object'].includes(type)||!Array.isArray(blocks))throw Error('房间资源位置无效');
-      for(const part of blocks){checkPart(part);refs.set(part.hash,part);}
-      rows.push([path,type,blocks]);
+    if(channel==='map')leaves.set(data.rows[0],{ref:page,count:data.rows.length,end:rows.length+data.rows.length});
+    for(const row of data.rows){
+      const [path,type,blocks]=row;
+      checkRow(path,type,blocks);
+      for(const part of blocks)refs.set(part.hash,part);
+      rows.push(row);
     }
   }
+  staged=null;
   let total=0,existing=0;
   const missing=new Set();
   for(const ref of refs.values()){
@@ -154,7 +282,8 @@ export async function readFiles(store,room,descriptor,{fetch,current=()=>true,pr
   const notify=partial=>progress(done+partial,total-existing,existing,total);
   notify(0);
   const nodes=new Map(), signatures=new Map(), children=new Map();
-  for(const [path,type,blocks] of rows.reverse()){
+  for(let i=rows.length-1;i>=0;i--){
+    const [path,type,blocks]=rows[i];
     guard();
     const id=JSON.stringify(path);
     if(nodes.has(id))throw Error('重复的资源路径');
@@ -199,7 +328,13 @@ export async function readFiles(store,room,descriptor,{fetch,current=()=>true,pr
   guard();
   if(children.size||!nodes.has('[]'))throw Error('房间清单缺少根记录');
   if(!restored.has(store))restored.set(store,new Map());
-  restored.get(store).set(channel,{room,values,nodes,signatures});
+  restored.get(store).set(channel,{room,hash:descriptor.hash,rows,leaves,values,nodes,signatures});
+  // The WeakMap is intentionally not persisted. Repopulate the host's
+  // allow-list from this verified traversal when reopening a saved room.
+  if(serve?.descriptor===descriptor&&!compiled.has(serve)){
+    for(const [id,page] of pages)refs.set(id,page);
+    compiled.set(serve,{room,store,rows,parts:refs,texts:new Map(),strings:new Map()});
+  }
   return nodes.get('[]');
 }
 function assign(parent,k,v){

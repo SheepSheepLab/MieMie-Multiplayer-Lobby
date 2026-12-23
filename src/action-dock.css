@@ -1,0 +1,270 @@
+/* Bottom actions within Lobby-owned surfaces. Their outer windows already use visual viewport insets. */
+.mm-lobby {
+  --mm-lobby-dock-edge: 5px;
+  --mm-lobby-dock-gap: 8px;
+  --mm-lobby-dock-bottom: 11px;
+  --mm-lobby-dock-hit: 44px;
+  --mm-lobby-dock-height: 46px;
+  --mm-lobby-dock-reserve: calc(var(--mm-lobby-dock-height) + var(--mm-lobby-dock-bottom) + 10px);
+}
+
+/* Match Hub's header box. Keep the divider inside the box so a 44px action fits.
+   Limit this to page chrome: the in-game HUD and content headings are independent. */
+.mm-lobby .mm-lobby-header,
+.mm-lobby :is(.mm-room-compact-head,.mm-library-head,.mm-sync-detail-head),
+.mm-lobby :is(.mm-attachment-card,.mm-confirm-card) > h2,
+.mm-lobby .mm-settings-dialog > h3,
+.mm-lobby.mm-chat-window .mm-chat-header,
+.mm-lobby.mm-game-dialog[data-catalog] .mm-gm-head {
+  box-sizing: border-box;
+  height: 49px;
+  min-height: 49px;
+  min-width: 0;
+  flex: none;
+  padding: 4px 12px 1px;
+  gap: 9px;
+}
+.mm-lobby :is(.mm-room-compact-head,.mm-library-head,.mm-sync-detail-head),
+.mm-lobby :is(.mm-attachment-card,.mm-confirm-card) > h2,
+.mm-lobby .mm-settings-dialog > h3,
+.mm-lobby.mm-chat-window .mm-chat-header,
+.mm-lobby.mm-game-dialog[data-catalog] .mm-gm-head {
+  display: flex;
+  align-items: center;
+  border-bottom: none;
+  box-shadow: inset 0 -1px var(--mm-head-line,var(--mm-line));
+}
+/* Action visibility keeps its centered emblem and full heading. */
+.mm-lobby .mm-room-compact-head .mm-crest-icon {width: 23px; height: 23px}
+.mm-lobby :is(.mm-library-head,.mm-sync-detail-head,.mm-gm-head) > div {min-width: 0}
+.mm-lobby :is(.mm-room-compact-head,.mm-library-head,.mm-sync-detail-head) h2,
+.mm-lobby :is(.mm-attachment-card,.mm-confirm-card) > h2,
+.mm-lobby .mm-settings-dialog > h3,
+.mm-lobby.mm-chat-window .mm-tool-title > div b,
+.mm-lobby.mm-game-dialog[data-catalog] .mm-gm-head > div h2 {
+  margin: 0;
+  min-width: 0;
+  font-size: 14.5px;
+  line-height: 1.2;
+  font-weight: 680;
+}
+.mm-lobby :is(.mm-attachment-card,.mm-confirm-card) > h2 {white-space: nowrap}
+.mm-lobby .mm-library-head p,
+.mm-lobby .mm-sync-detail-head small,
+.mm-lobby.mm-chat-window .mm-tool-title > div small,
+.mm-lobby.mm-game-dialog[data-catalog] .mm-gm-head > div p {
+  display: block;
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.mm-lobby .mm-lobby-header .mm-brand {gap: 9px}
+.mm-lobby .mm-lobby-header .mm-product-icon {width: 29px; height: 29px}
+.mm-lobby .mm-lobby-header .mm-brand-text h2 {font: 680 14.5px/1.2 system-ui,sans-serif}
+.mm-lobby .mm-brand-version {font-size: 11px; color: #cfb889}
+.mm-lobby .mm-lobby-header .mm-subtitle {margin-top: 2px; font: 11px/1.2 system-ui,sans-serif}
+.mm-lobby .mm-lobby-header .mm-settings-button {width: 44px; height: 44px}
+.mm-lobby .mm-lobby-header .mm-settings-button svg {width: 21px; height: 21px}
+
+.mm-lobby .mm-lobby-dock-surface {position: relative}
+.mm-lobby .mm-lobby-dock-surface > .mm-scroll,
+.mm-lobby .mm-lobby-dock-surface > .mm-sync-center > .mm-scroll,
+.mm-lobby .mm-lobby-dock-surface > .mm-settings-body {
+  padding-bottom: var(--mm-lobby-dock-reserve);
+  scroll-padding-bottom: var(--mm-lobby-dock-reserve);
+}
+.mm-lobby .mm-lobby-dock-surface > :is(.mm-notice, .mm-sheet-notice, .mm-sync-detail-status:not(:empty)) {
+  position: relative;
+  margin-bottom: var(--mm-lobby-dock-reserve);
+  margin-inline: var(--mm-gutter);
+  padding: 7px 10px;
+  background: #14232d;
+  border-inline-start: 2px solid #bc9a5e;
+  border-radius: 2px;
+  color: #f1d3a3;
+  overflow-wrap: anywhere;
+  max-height: min(22dvh, 88px);
+  overflow: auto;
+  flex: none;
+}
+.mm-lobby .mm-lobby-dock-surface:has(> :is(.mm-notice, .mm-sheet-notice, .mm-sync-detail-status:not(:empty))) > .mm-scroll,
+.mm-lobby .mm-lobby-dock-surface:has(> .mm-sheet-notice) > .mm-sync-center > .mm-scroll {
+  padding-bottom: 10px;
+  scroll-padding-bottom: 10px;
+}
+
+.mm-lobby .mm-lobby-statusline {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #7e909c;
+}
+
+.mm-lobby .mm-settings-dialog.mm-lobby-dock-surface {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mm-lobby .mm-settings-dialog > .mm-settings-body {min-height: 0; overflow: auto}
+.mm-lobby.mm-chat-window.mm-lobby-dock-surface > .mm-tool-content {padding-bottom: var(--mm-lobby-dock-reserve)}
+.mm-lobby :is(.mm-confirm-card,.mm-attachment-card).mm-lobby-dock-surface {
+  padding: 0 12px var(--mm-lobby-dock-reserve);
+}
+.mm-lobby :is(.mm-confirm-card,.mm-attachment-card) > h2 {
+  margin-inline: -12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mm-lobby :is(.mm-confirm-card,.mm-attachment-card) > h2::-webkit-scrollbar {display: none}
+.mm-lobby .mm-confirm-card .mm-lobby-dock button.danger::before {
+  background: linear-gradient(#673d32,#3b2526);
+  box-shadow: inset 0 0 0 1px #cc956d;
+}
+
+.mm-lobby .mm-lobby-dock,
+.mm-lobby.mm-utility .mm-lobby-dock {
+  position: absolute;
+  inset-inline: 0;
+  bottom: var(--mm-lobby-dock-bottom);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
+}
+
+.mm-lobby .mm-lobby-dock-shell {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  min-height: var(--mm-lobby-dock-height);
+  max-width: 100%;
+  min-width: 0;
+  gap: var(--mm-lobby-dock-edge);
+  padding: 1px var(--mm-lobby-dock-edge);
+  border-radius: 999px;
+  background: rgba(9, 18, 28, .72);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 9px 24px #02070abb, 0 2px 8px #0008, inset 0 1px 1px #e4c48958, inset 0 -1px 1px #5782854a;
+  pointer-events: auto;
+}
+
+.mm-lobby .mm-lobby-dock-shell::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(145deg, #f0d9a9b0 0%, #c5a66b63 36%, #b7905936 64%, #52777a84 100%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.mm-lobby .mm-lobby-dock-actions, .mm-lobby .mm-lobby-dock-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--mm-lobby-dock-gap);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mm-lobby .mm-lobby-dock-actions:has(+ .mm-lobby-dock-nav) {flex: none}
+.mm-lobby .mm-lobby-dock-nav {
+  padding-inline-start: var(--mm-lobby-dock-edge);
+  background: linear-gradient(transparent,#c5a66b69,transparent) left center / 1px 80% no-repeat;
+  overscroll-behavior-inline: contain;
+  scroll-padding-inline: 5px;
+}
+.mm-lobby .mm-lobby-dock-nav[data-before=true],
+.mm-lobby .mm-lobby-dock-nav[data-after=true] {
+  -webkit-mask-image: linear-gradient(90deg,var(--mm-dock-start,#000),#000 8px,#000 calc(100% - 8px),var(--mm-dock-end,#000));
+  mask-image: linear-gradient(90deg,var(--mm-dock-start,#000),#000 8px,#000 calc(100% - 8px),var(--mm-dock-end,#000));
+}
+.mm-lobby .mm-lobby-dock-nav[data-before=true] {--mm-dock-start: transparent}
+.mm-lobby .mm-lobby-dock-nav[data-after=true] {--mm-dock-end: transparent}
+
+.mm-lobby .mm-lobby-dock-shell :is(button,a),
+.mm-lobby.mm-utility .mm-lobby-dock-shell button {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 76px;
+  height: var(--mm-lobby-dock-hit);
+  min-height: var(--mm-lobby-dock-hit);
+  padding: 0 12px;
+  gap: 5px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: #d8c79f;
+  font: 600 13px/1.2 system-ui,sans-serif;
+  letter-spacing: normal;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.mm-lobby .mm-lobby-dock-shell :is(button,a)::before {
+  position: absolute;
+  content: '';
+  z-index: -1;
+  inset: 4px 0;
+  border-radius: inherit;
+  background: var(--mm-lobby-dock-face,transparent);
+  box-shadow: inset 0 0 0 1px var(--mm-lobby-dock-line,transparent);
+  pointer-events: none;
+}
+
+.mm-lobby .mm-lobby-dock-shell .mm-lobby-dock-back {
+  --mm-lobby-dock-face: linear-gradient(180deg,#e4c08718,#c5a66b0b);
+  color: #efe5cf;
+}
+.mm-lobby .mm-lobby-dock-shell .mm-lobby-dock-back::after {
+  order: -1;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  content: '';
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m10 5-7 7 7 7M3 12h18' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m10 5-7 7 7 7M3 12h18' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.mm-lobby .mm-lobby-dock-shell button[aria-pressed=true] {
+  --mm-lobby-dock-face: linear-gradient(160deg,#c5a66b3a,#c5a66b14);
+  --mm-lobby-dock-line: #c5a66b70;
+  color: #f1e3c6;
+}
+.mm-lobby .mm-lobby-dock-shell button.primary {
+  --mm-lobby-dock-face: linear-gradient(#274c5b,#12303e);
+  --mm-lobby-dock-line: #c5a66ba3;
+  color: #f4e3b9;
+}
+.mm-lobby .mm-lobby-dock-shell :is(button,a):hover:not(:disabled) {
+  background: transparent;
+  color: #fff0cf;
+}
+.mm-lobby .mm-lobby-dock-shell :is(button,a):hover:not(:disabled)::before {filter: brightness(1.17)}
+.mm-lobby .mm-lobby-dock-shell :is(button,a):focus-visible {outline-offset: -5px}
+
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .mm-lobby .mm-lobby-dock-shell {background: #0b1923}
+}

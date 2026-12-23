@@ -9,6 +9,8 @@ import {cardEffectDuration,cardEffectMarkup,cardPatternEffect,rocketImpactDelay,
 import {createDialogMotion} from '../../presentation/dialog-motion';
 import { identify, landlordHints, patternLabels, pickLandlordRange } from '../climbing-patterns.mjs';
 import styles from './table.css';
+import tableOverlayStyles from '../table-overlays.css';
+import { tableRulesMarkup, tableRuleSubtitles } from '../table-overlays';
 import {classicCardBack,classicCardStyles} from '../table-art';
 import { resolveDrawFastPlay } from '../fast.mjs';
 import {
@@ -25,6 +27,7 @@ export type CardTableOptions = {
   onAction(action: CardTableAction): void | Promise<void>;
   onRoundAction?(action: RoundAction): void | Promise<void>;
   sound?: boolean;
+  externalRules?: boolean;
   onAudioStatus?: (status:string, failed:boolean)=>void;
   audioContext?: () => AudioContext | undefined;
   onMenu?(): void;
@@ -42,6 +45,7 @@ const reasonLabels: Record<string, string> = {
 const kindLabel = (kind = '') => labels[kind] ?? '出牌';
 const sevensOrder = (a: number, b: number) => sevensRankPosition(rankOf(a)) - sevensRankPosition(rankOf(b)) || a - b;
 const cardSpacingRatio = .54;
+const landlordDeal = 20;
 const proportionalCardStep = (face: number) => Math.round(face * cardSpacingRatio);
 const cardStep = (face: number, narrow: boolean) => Math.max(narrow ? 22 : 25, proportionalCardStep(face));
 const rowCapacity = (width: number, face: number, step: number, limit = Infinity) =>
@@ -71,10 +75,9 @@ function seatView(state: CardTableSnapshot, seat: number, position: string) {
   const meta = state.game === 'sevens' && match?.counts[seat] != null
     ? `<span class="seat-count">手牌 <b>${match.counts[seat]}</b></span><span class="seat-covered">扣牌 <b>${match.coveredCounts?.[seat] ?? 0}</b></span>`
     : `${role ? `<span class="role ${role === '地主' || role === '庄家' ? 'gold' : ''}">${role}</span>` : ''}${count ? `<span class="seat-count">${count}</span>` : ''}${stake}`;
-  return `<div class="seat ${position}" data-seat="${seat}" ${turn ? 'data-turn aria-current="true"' : ''}>
-    <span class="avatar avatar-${seat}" aria-hidden="true">${seatSymbols[seat]}</span>
+  return `<div class="seat ${position}" ${role==="地主"||role==="庄家"||role.includes("庄位")?"data-gold-seat":""} data-seat="${seat}" ${turn ? 'data-turn aria-current="true"' : ''}>
+    <span class="avatar avatar-${seat}" ${turn ? 'role="img" aria-label="行动中"' : 'aria-hidden="true"'}>${seatSymbols[seat]}</span>
     <span class="seat-info"><strong title="${title}">${title}</strong>${meta ? `<span class="seat-meta">${meta}</span>` : ''}</span>
-    ${turn ? '<span class="turn-dot" title="行动中" aria-label="行动中"></span>' : ''}
     ${chip?.family === 'blackjack' ? blackjackGuestCards(chip, seat) : ''}
   </div>`;
 }
@@ -118,7 +121,7 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
   const view = host.ownerDocument.defaultView!;
   const root = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
   const sheet = host.ownerDocument.createElement('style');
-  sheet.textContent = styles + classicCardStyles;
+  sheet.textContent = styles + classicCardStyles + tableOverlayStyles;
   const board = host.ownerDocument.createElement('section');
   board.className = 'table';
   board.style.setProperty('--card-spacing', String(cardSpacingRatio));
@@ -146,11 +149,9 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
   dragLayer.className = 'drag-layer';
   dragLayer.setAttribute('aria-hidden', 'true');
   const rules = host.ownerDocument.createElement('div');
-  rules.className = 'rules-layer';
+  rules.className = 'rules-layer mm-table-rules-overlay';
   rules.hidden = true;
-  rules.innerHTML = `<section class="rules-panel" id="landlord-rules" role="dialog" aria-modal="true" aria-labelledby="rules-title">
-    <header><h2 id="rules-title">本桌规则</h2><button type="button" data-action="close-rules">关闭</button></header>
-    <div class="rules-body" tabindex="0" role="region" aria-label="斗地主规则说明">
+  rules.innerHTML = tableRulesMarkup('landlord-rules', '斗地主', 'landlord', `
       <h3>叫分与底牌</h3>
       <p>三名玩家各发 17 张牌，另留 3 张底牌。依次选择不叫或报更高的分，最高叫分玩家成为地主。叫到 3 分立即定地主，三人都不叫则重新发牌。地主收取公开的底牌并先出。</p>
       <h3>出牌与过牌</h3>
@@ -162,12 +163,14 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
         <li>四张同点是炸弹，也可以带两张不同点数的单牌或两对。大小王一起出是王炸。</li></ul>
       <h3>胜负与倍率</h3>
       <p>地主先出完则地主胜，任一农民先出完则农民方胜。叫分决定基础倍率，每次炸弹、王炸各翻倍。地主获胜且农民从未出牌，或农民获胜且地主只出过一次，触发春天再翻倍。</p>
-    </div>
-  </section>`;
-  const rulesMotion=createDialogMotion(rules.querySelector<HTMLElement>('.rules-panel')!);
+  `, 'data-action="close-rules"', 'role="region" aria-label="斗地主规则说明"');
+  const rulesMotion=createDialogMotion(rules.querySelector<HTMLElement>('.mm-table-rules')!);
   let closingRules=false;
+  let rulesTrigger: HTMLElement | null = null;
   const closeRules = rules.querySelector<HTMLButtonElement>('[data-action=close-rules]')!;
-  const rulesBody = rules.querySelector<HTMLElement>('.rules-body')!;
+  const rulesBody = rules.querySelector<HTMLElement>('.mm-table-rules-copy')!;
+  const rulesGame = rules.querySelector<HTMLElement>('#landlord-rules-title span')!;
+  const rulesSubtitle = rules.querySelector<HTMLElement>('.mm-table-rules-kicker')!;
   board.append(content, shuffleLayer, effectLayer, dragLayer, rules);
   root.replaceChildren(sheet, board);
   const travel=tableMotion(board,content);
@@ -180,7 +183,7 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
     const {width,height} = entry.contentRect;
     const landscape = Math.round(width) >= 470 && height <= 360 && width >= height * 1.25;
     board.toggleAttribute('data-compact-landscape', landscape);
-    if (landscape) board.style.setProperty('--landscape-table-height', `${height}px`);
+    board.toggleAttribute('data-landscape', width >= 470 && height <= 450 && width >= height * 1.25);
     board.toggleAttribute('data-sevens-landscape', width >= 470 && height <= 410 && width >= height * 1.25);
     endSwipe();
     clearDrop();
@@ -272,50 +275,85 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
     const cards = Array.from(played.querySelectorAll<HTMLElement>('.card'));
     const handFace = content.querySelector<HTMLElement>('.hand .card')?.offsetWidth;
     const minReadableFace = board.hasAttribute('data-compact-landscape') ? 22 : 34;
-    const preferred = handFace ? Math.max(minReadableFace, Math.round(handFace * .60)) : cards[0]?.offsetWidth;
     const trick = played.parentElement!;
+    const previousFace = handFace ? Math.max(minReadableFace, Math.round(handFace * .60)) : cards[0]?.offsetWidth;
     const field = trick.parentElement!;
-    if (!preferred || !field.clientHeight) return;
+    if (!previousFace || !field.clientHeight) return;
     const width = played.clientWidth;
     const trickStyle = view.getComputedStyle(trick);
-    const available = field.clientHeight - parseFloat(view.getComputedStyle(field).paddingBottom)
-      - trick.querySelector<HTMLElement>('.play-label')!.offsetHeight - parseFloat(trickStyle.rowGap);
     const limit = trick.matches('.trick-left,.trick-right') ? 10 : undefined;
     const overlap = parseFloat(trickStyle.getPropertyValue('--played-overlap'));
-    let face = preferred;
+    const opponent = !trick.matches('.trick-self');
+    let face = Math.min(width, previousFace * (opponent ? 1.5 : 1));
+    const height = field.clientHeight - parseFloat(view.getComputedStyle(field).paddingBottom);
+    const caption = trick.querySelector<HTMLElement>('.play-label')!;
+    const captionSpace = caption.offsetHeight + parseFloat(trickStyle.rowGap);
+    const stripWidth = face + (cards.length - 1) * proportionalCardStep(face);
+    const captionWidth = (width - stripWidth) / (limit ? 1 : 2);
+    // Keep the intended size when the cards and description can share one line.
+    const inlineCaption = opponent && board.hasAttribute('data-landscape')
+      && face * 1.4 + captionSpace > height && face * 1.4 <= height
+      && (!limit || cards.length <= limit) && captionWidth >= caption.scrollWidth + 8;
+    trick.toggleAttribute('data-inline-caption', inlineCaption);
+    const available = height - (inlineCaption ? 0 : captionSpace);
     while (face > 16) {
       const rows = Math.ceil(cards.length / rowCapacity(width, face, proportionalCardStep(face), limit));
       if (face * (1.4 + (rows - 1) * (1.4 - overlap)) <= available) break;
       face--;
     }
     played.style.setProperty('--face', `${face}px`);
-    layoutRows(played, cards, width, face, proportionalCardStep(face), 'played-row', limit);
+    const step = proportionalCardStep(face);
+    layoutRows(played, cards, width, face, step, 'played-row', limit);
+    trick.style.setProperty('--played-width', `${face + (cards.length - 1) * step}px`);
   }
 
   function layoutHand() {
+    const style = view.getComputedStyle(board);
+    const fullWidth = board.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 2;
+    if (fullWidth <= 0) return;
+    const compact = board.hasAttribute('data-short');
+    const narrow = board.hasAttribute('data-narrow');
+    const tight = board.hasAttribute('data-tight');
+    const maxFace = tight ? 44 : compact ? 55 : 82;
+    // Size every hand against the same full-width landlord deal, even on games with fewer cards.
+    const landlordCardsPerRow = narrow ? landlordDeal / 2 : landlordDeal;
+    const preferredFace = Math.min(maxFace, Math.max(tight ? 36 : compact || narrow ? 42 : 49, fullWidth * (compact ? .12 : .14)));
+    const face = Math.min(preferredFace, Math.floor((fullWidth - landlordCardsPerRow) / (1 + (landlordCardsPerRow - 1) * cardSpacingRatio)));
+    const step = board.hasAttribute('data-compact-landscape') ? proportionalCardStep(face) : cardStep(face, narrow);
+    board.style.setProperty('--player-hand-face', `${face}px`);
+    board.style.setProperty('--player-hand-step', `${step}px`);
+    const splitHands = content.querySelectorAll<HTMLElement>('.chip-hands[data-split] .card-strip');
+    if (splitHands.length) {
+      const strips = [...splitHands].map(strip => ({
+        strip,
+        width: strip.clientWidth,
+        cards: [...strip.querySelectorAll<HTMLElement>('.card')],
+      }));
+      const longest = Math.max(...strips.map(({ cards }) => cards.length));
+      const width = Math.min(...strips.map(({ width }) => width));
+      const availableStep = Math.floor((width - face) / Math.max(1, longest - 1));
+      // Keep the corner rank exposed. Longer deals can use another row at the same face size.
+      const splitStep = Math.min(step, Math.max(Math.ceil(face * .4), availableStep));
+      for (const { strip, cards } of strips) layoutRows(strip, cards, width, face, splitStep, 'split-hand-row');
+      return;
+    }
     const hand = content.querySelector<HTMLElement>('.hand');
     if (!hand || !hand.clientWidth) {
       board.style.removeProperty('--sevens-hand-width');
       return;
     }
     const width = hand.clientWidth;
-    const compact = board.hasAttribute('data-short');
-    const narrow = board.hasAttribute('data-narrow');
-    const tight = board.hasAttribute('data-tight');
-    const lowSevens = game() === 'sevens' && board.hasAttribute('data-compact-landscape');
-    const maxFace = lowSevens ? 32 : tight ? (game() === 'sevens' ? 38 : 44) : compact ? 55 : 82;
-    const face = Math.min(maxFace, Math.max(tight ? 36 : compact || narrow ? 42 : 49, width * (compact ? .12 : .14)));
-    const handCardStep = lowSevens ? proportionalCardStep(face) : cardStep(face, narrow);
     const cards = Array.from(hand.querySelectorAll<HTMLButtonElement>('[data-card]'));
+    const gameId = game();
+    const limit = narrow && (gameId === 'landlord' || gameId === 'fast') ? (gameId === 'landlord' ? landlordDeal : 16) / 2 : undefined;
     // Keep the sorted hand in reading order and share the cards evenly between rows.
-    hand.style.setProperty('--face', `${face}px`);
-    const counts = layoutRows(hand, cards, width, face, handCardStep, 'hand-row');
-    if (game() === 'sevens') {
+    const counts = layoutRows(hand, cards, width, face, step, 'hand-row', limit);
+    if (gameId === 'sevens') {
       const longest = counts.at(-1) ?? 1;
-      board.style.setProperty('--sevens-hand-width', `${face + (longest - 1) * handCardStep}px`);
+      board.style.setProperty('--sevens-hand-width', `${face + (longest - 1) * step}px`);
     }
     hand.toggleAttribute('data-multirow', counts.length > 1);
-    hand.toggleAttribute('data-overlap', handCardStep < face * .52);
+    hand.toggleAttribute('data-overlap', step < face * .52);
   }
 
   function updateClock() {
@@ -402,12 +440,15 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
     content.innerHTML = `<div class="table-art" aria-hidden="true"></div><div class="rim" aria-hidden="true"></div>
       <div class="scorebar" ${gameId === 'landlord' ? 'data-bottom' : ''}>
         <div class="game-name">
-          <div class="game-heading"><strong>${title}</strong><button type="button" class="rules-trigger" data-action="rules" aria-haspopup="dialog" aria-controls="landlord-rules" aria-expanded="${!rules.hidden}">规则</button><slot name="table-menu"></slot></div>
+          <div class="game-heading"><strong>${title}</strong></div>
           <div class="round-line"><span>第 ${state.round} 局</span>${options.onMenu ? '<button type="button" data-action="menu">换游戏</button>' : ''}</div>
         </div>
-        ${gameId === 'landlord' ? `<div class="bottom" role="group" aria-label="${match?.bottom?.length ? '地主底牌' : '底牌未公开'}">
-          <span>底牌</span><div>${match?.bottom?.length ? match.bottom.map(card => cardFace(card)).join('') : `<span class="back" aria-hidden="true">${classicCardBack()}</span>`.repeat(3)}</div></div>` : ''}
-        ${stat ? `<div class="multiplier">${stat}</div>` : ''}
+        <div class="table-stats">
+          ${!options.externalRules && gameId === 'landlord' ? `<div class="bottom" role="group" aria-label="${match?.bottom?.length ? '地主底牌' : '底牌未公开'}">
+            <span>底牌</span><div>${match?.bottom?.length ? match.bottom.map(card => cardFace(card)).join('') : `<span class="back" aria-hidden="true">${classicCardBack()}</span>`.repeat(3)}</div></div>` : ''}
+          ${!options.externalRules && stat ? `<div class="multiplier">${stat}</div>` : ''}
+        </div>
+        ${options.externalRules ? '' : `<div class="table-tools"><button type="button" class="rules-trigger" data-action="rules" aria-haspopup="dialog" aria-controls="landlord-rules" aria-expanded="${!rules.hidden}">规则</button><slot name="table-menu"></slot></div>`}
       </div>
       <div class="play-space"><div class="opponents" data-count="${opponents.length}" ${sevens ? `style="--opponent-count:${opponents.length}"` : ''}>${opponents.map(seat => seatView(state!, seat, relative(seat))).join('')}</div>
       <div class="field" ${!shownResult && (gameId === 'sevens' || chip) ? 'data-central' : ''}>
@@ -429,7 +470,7 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
           <div class="hand-row">${hand.map(card => cardFace(card, true, selected.has(card), canAct && !bid && (!playable || playable.has(card)))).join('')}</div></div>` : ''}
       </div>`}
       ${gameId==='sevens'?'<span class="card cover-flight-face" aria-hidden="true">'+classicCardBack()+'</span>':''}
-      <div class="own-row">${(me >= 0 || !sevens) && playerSeats.includes(Math.max(0, me)) ? seatView(state, Math.max(0, me), 'self') : ''}
+      <div class="own-row" ${me >= 0 ? 'data-self' : ''}>${(me >= 0 || !sevens) && playerSeats.includes(Math.max(0, me)) ? seatView(state, Math.max(0, me), 'self') : ''}
         ${!shownResult && !sevens && notices ? `<span class="table-notice${chip ? '' : ' compact-notice'}" title="${notices}">${notices}</span>` : ''}
         ${me < 0 ? '<span class="hand-meta">观战</span>' :
           hand.length && (!sevens || selected.size) ? `<span class="hand-meta">${selected.size ? `已选 ${selected.size} 张` : '你的手牌'}</span>` : ''}
@@ -506,6 +547,8 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
       board.setAttribute('aria-label', `${gameInfo.title}牌桌`);
       board.style.setProperty('--scenery', `url("${gameInfo.art}")`);
       rulesBody.setAttribute('aria-label', `${gameInfo.title}规则说明`);
+      rulesGame.textContent = ` · ${gameInfo.title}`;
+      rulesSubtitle.textContent = tableRuleSubtitles[nextGame];
       rulesBody.innerHTML = nextGame === 'landlord' ? landlordRules
         : (nextGame==='fast'&&match&&!match.fastSequence?[
           ['本局规则','本局沿用开桌时的规则。每人起手五张，跟牌同型且点数更大即可。四张同点为炸弹，单张 2 可压炸弹。'],
@@ -835,13 +878,15 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
     }
   }
 
-  function showRules(open: boolean) {
-    const trigger=content.querySelector<HTMLButtonElement>('[data-action=rules]');
+  function showRules(open: boolean, control?: HTMLElement) {
+    const trigger=control ?? (rulesTrigger?.isConnected ? rulesTrigger : content.querySelector<HTMLButtonElement>('[data-action=rules]'));
     trigger?.setAttribute('aria-expanded',String(open));
     if(open){
+      rulesTrigger=trigger;
       endSwipe();
       closingRules=false;
       rules.hidden=false;
+      host.setAttribute('data-rules-open','');
       rulesBody.scrollTop=0;
       closeRules.focus();
       content.inert=true;
@@ -852,9 +897,11 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
       rulesMotion.exit(()=>{
         closingRules=false;
         rules.hidden=true;
+        host.removeAttribute('data-rules-open');
         content.inert=false;
         content.removeAttribute('aria-hidden');
-        content.querySelector<HTMLButtonElement>('[data-action=rules]')?.focus({preventScroll:true});
+        (rulesTrigger?.isConnected ? rulesTrigger : content.querySelector<HTMLButtonElement>('[data-action=rules]'))?.focus({preventScroll:true});
+        rulesTrigger=null;
       });
     }
   }
@@ -936,10 +983,13 @@ export function mountCardTable(host: HTMLElement, options: CardTableOptions) {
   board.addEventListener('lostpointercapture', endSwipe);
   return {
     update, selectCards,
+    openRules: (control: HTMLElement) => showRules(true, control),
     setSound: sound.setEnabled,
     unlockSound: sound.unlock,
     previewSound: ()=>sound.play('deal'),
     destroy() {
+      rulesTrigger?.setAttribute('aria-expanded','false');
+      host.removeAttribute('data-rules-open');
       endSwipe();
       disposed = true;
       stopShuffle();

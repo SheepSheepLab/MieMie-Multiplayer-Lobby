@@ -96,7 +96,7 @@ export function player(state: MahjongSnapshot, seat: number) {
   const balance = match ? (match.points[seat] ?? 0).toLocaleString('zh-CN') : state.players[seat] ? '已入座' : '等待入座';
   const tag = won ? '已和' : reach ? '立直' : lack != null ? `缺${suits[lack]}` : match?.submitted[seat] && (match.stage === 'lack' || match.stage === 'exchange')
     ? '已确认' : match?.dealer === seat ? '庄' : '';
-  return `<div class="player ${side}" data-seat="${seat}" ${active ? 'data-active' : ''}>
+  return `<div class="player ${side}" data-seat="${seat}" ${active ? 'data-active aria-current="true"' : ''}>
     <span class="wind" aria-label="${wind}风">${wind}</span>
     <div class="player-info"><span class="player-name" title="${seatName(state, seat)}">${seatName(state, seat)}${seat === state.mySeat ? ' <small>你</small>' : ''}</span>
       <span class="balance">${balance}${tag ? ` <span class="tag">${tag}</span>` : ''}</span></div>

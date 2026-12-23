@@ -1,39 +1,76 @@
+import { promotePreparedShares } from './script-sync.mjs';
 import { validatePlayers, splitReply } from './context.mjs';
 import { maskActionSegments, migratePrivateAction, privateActionMode, validateActionSegments } from './action-segments.mjs';
 import {captureMoneyBaseline,carryMoneyToBranch,commitMoneyStatus} from './games/rp-money.mjs';
 export const uuid = () => crypto.randomUUID();
 const actionModes=['public','hidden','mixed'];
-export function text(value, max, label) {
-  if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(`${label}为空或过长`);
+function roomLabel(value,label) {
+  if(typeof value!=='string'||!value.trim())throw Error(`${label}为空或无效`);
   return value.trim();
 }
-export const chatMessageText = value => text(value,3000,'聊天消息');
+export function chatMessageText(value) {
+  const content=typeof value==='string'?value.trim():'';
+  if (!content) throw Error('聊天消息为空或无效');
+  return content;
+}
+function publicActionText(value) {
+  if(typeof value!=='string'||!value.trim())throw Error('行动为空或无效');
+  return value;
+}
 export function persona(value) {
+  const name = value?.name;
   const description = value?.description ?? '';
-  if (typeof description !== 'string' || description.length > 16000) throw Error('角色描述无效或过长');
-  return { name: text(value?.name, 80, '角色名'), description: description.trim() };
+  if (typeof name !== 'string' || !name.trim()) throw Error('角色名为空或无效');
+  if (typeof description !== 'string') throw Error('角色描述无效');
+  return { name, description };
 }
 export const sceneFields = [
-  ['intro', '场景简介', 900],
-  ['rules', '公开规则', 1800],
-  ['opening', '开场白', 3200],
+  ['intro', '场景简介'],
+  ['rules', '公开规则'],
+  ['opening', '开场白'],
 ];
 export function publicScene(value) {
-  return Object.fromEntries(sceneFields.flatMap(([key, label, max]) => {
+  return Object.fromEntries(sceneFields.flatMap(([key, label]) => {
     const input = value?.[key];
     return input == null || input === '' || (typeof input === 'string' && !input.trim())
-      ? [] : [[key, text(input, max, label)]];
+      ? [] : [[key, roomLabel(input,label)]];
   }));
 }
+
+function finishRound(state,result,reroll=false){
+  delete state.moneyBaseline;
+  delete state.nativePrepared;
+  if(reroll){state.results[state.results.length-1]=result;state.operation=null;}
+  else{state.results.push(result);state.round++;}
+  state.actions=[];state.frozen=null;state.generationKind=null;state.phase='host-action';state.error='';
+  return result;
+}
+
+// Exceptions from the host, a model or a processor may quote a private input.
+// Only the room-facing explanation travels with the state. Associate the
+// detailed cause with the in-memory transaction, including on rollback.
+const localFailures=new WeakMap();
+function rememberFailure(state,detail,notice) {
+  state.error=notice;
+  if(detail&&detail!==notice)localFailures.set(state,{notice,detail:String(detail)});
+  else localFailures.delete(state);
+}
+function carryFailure(from,to) {
+  const failure=localFailures.get(from);
+  if(failure&&failure.notice===to.error)localFailures.set(to,failure);
+  return to;
+}
+
 export class Room {
   constructor(state, save = () => {}) { this.state = state; this.save = save; }
-  static restore(state) {
+  static restore(state, savedGuests=[]) {
     const room = new Room(state);
     state.players[0].online = true;
     if (state.phase === 'lobby') {
       // A restored lobby has no live guest connections. Reclaim an old seat
       // only when its guest actually returns and the seat is still available.
-      room.restoredGuests = state.players.slice(1).filter(Boolean);
+      const guests=[...savedGuests,...state.players.slice(1).filter(Boolean)];
+      room.restoredGuests = [...new Map(guests.map(player=>[player.token,player])).values()];
       state.players.fill(null, 1);
     } else {
       for (const player of state.players.slice(1)) if (player) player.online = false;
@@ -42,7 +79,8 @@ export class Room {
       const reroll = state.generationKind==='reroll';
       state.phase = reroll?'host-action':'error';
       if(reroll)state.frozen=null;
-      state.error = reroll?'房主刷新中断了重 Roll，已保留原回复':'房主刷新中断了生成，可重试本轮';
+      state.error = state.nativePrepared?'酒馆尚未确认上次联机楼层已保存，可以重试确认':
+       reroll?'房主刷新中断了重 Roll，已保留原回复':'房主刷新中断了生成，可重试本轮';
     }
     if (privateActionMode(state.actionVisibility)) {
       state.actions=state.actions.map(migratePrivateAction);
@@ -57,18 +95,40 @@ export class Room {
   }
   static create(profile, token, title, actionVisibility = 'public', scene) {
     if(!actionModes.includes(actionVisibility)) throw new Error('行动模式无效');
-    return new Room({ actionVisibility, scene: publicScene(scene), id: uuid(), title: text(title,80,'房间名称'), revision: 0, phase: 'lobby', round: 1,
+    return new Room({ actionVisibility, scene: publicScene(scene), id: uuid(), title: roomLabel(title,'房间名称'), revision: 0, phase: 'lobby', round: 1,
       players: [{...persona(profile), id: uuid(), seat: 0, token, online: true, ready: true}, null, null, null],
       lockedSeats:[false,false,false,false],revokedTokens:[],chat: [], chatEpoch: 0, actions: [], results: [], members: [], frozen: null, error: '', binding: null, baseHistory: [] });
   }
+  stage(change) {
+    const state=this.state,restoredGuests=this.restoredGuests;
+    this.state=carryFailure(state,structuredClone(state));
+    this.restoredGuests=structuredClone(restoredGuests);
+    this.staging=true;
+    try {
+      const value=change();
+      return {value,state:this.state,restoredGuests:this.restoredGuests};
+    } finally {
+      this.state=state;
+      this.restoredGuests=restoredGuests;
+      this.staging=false;
+    }
+  }
   change(fn) {
-    const before = structuredClone(this.state);
-    try { const result = fn(this.state); this.state.revision++; this.save(this.state); return result; }
+    const apply=()=>{
+      const result=fn(this.state);
+      if(!this.state.error)localFailures.delete(this.state);
+      this.state.revision++;
+      return result;
+    };
+    if(this.staging)return apply();
+    const before = carryFailure(this.state,structuredClone(this.state));
+    try { const result=apply();this.save(this.state);return result; }
     catch (error) { this.state = before; throw error; }
   }
   replaceGameTable(table) {
     const before = this.state;
-    this.state = {...before, gameTable: table, revision: before.revision + 1};
+    this.state = carryFailure(before,{...before, gameTable: table, revision: before.revision + 1});
+    if(this.staging)return;
     try { this.save(this.state); }
     catch (error) { this.state = before; throw error; }
   }
@@ -114,7 +174,13 @@ export class Room {
     if(this.state.revokedTokens?.includes(token))throw new Error('该入房凭据已被房主移除');
     const old=this.state.players[seat];
     if (!old || seat===0 || old.online || this.state.lockedSeats?.[seat] || this.state.phase==='lobby' || this.state.phase==='generating' || this.state.phase==='ended') throw new Error('当前不能接管这个角色');
-    return this.change(() => { old.token=token;old.actionOwner=uuid();old.online=true;return old.id; });
+    // Role data follows the character. Team chat starts at approval, even
+    // after reconnecting or restoring the host save. No wall-clock comparison.
+    return this.change(s => {
+      old.chatFrom={epoch:s.chatEpoch,index:s.chat.length};
+      old.token=token;old.actionOwner=uuid();old.online=true;
+      return old.id;
+    });
   }
   lock(seat, locked) {
     if(this.state.phase==='ended')throw Error('房间已经结束');
@@ -179,9 +245,9 @@ export class Room {
     if(!['host-action','actions'].includes(s.phase)) throw new Error('当前不能提交行动');
     if(p.seat!==0 && s.phase==='host-action') throw new Error('请等待房主先公布行动');
     const segments=!skip&&privateActionMode(s.actionVisibility)?validateActionSegments(command.segments,s.actionVisibility):null;
-    const content=skip?'本轮跳过':segments?undefined:text(command.content,12000,'行动');
+    const content=skip?'本轮跳过':segments?undefined:publicActionText(command.content);
     return this.change(state=>{
-      const action={id:text(command.id,80,'行动编号'),round:s.round,playerId:id,seat:p.seat,name:p.name,
+      const action={id:roomLabel(command.id,'行动编号'),round:s.round,playerId:id,seat:p.seat,name:p.name,
         skip,order:s.actions.length,
         ...(segments?{segments,actionOwner:p.actionOwner??p.id}:{content})};
       state.actions.push(action);state.phase='actions';
@@ -194,35 +260,64 @@ export class Room {
     });
   }
   beginGeneration() {
-    if(!['ready','error'].includes(this.state.phase)||!this.state.frozen) throw new Error('本轮尚未收齐行动');
+    if(!['ready','error'].includes(this.state.phase)||!this.state.frozen)throw new Error('本轮尚未收齐行动');
+    if(this.state.nativePrepared)throw Error('请先确认上次原生回合的存档');
     return this.change(s=>{s.phase='generating';s.generationKind=null;s.error='';s.attemptId=uuid();s.moneyBaseline=captureMoneyBaseline(s);return s.attemptId;});
   }
   failBeforeGeneration(error) {
     if(this.state.phase!=='ready')return;
-    this.change(s=>{s.phase='error';s.error=String(error).slice(0,500);});
+    this.change(s=>{s.phase='error';rememberFailure(s,error,'本轮准备失败，行动已保留，请房主检查房间后重试。');});
   }
-  fail(attemptId, error) {
-    if(this.state.phase!=='generating'||this.state.attemptId!==attemptId) return;
+  fail(attemptId, error, {preserveNative=false,notice}={}) {
+    if(this.state.attemptId!==attemptId||
+       (this.state.phase!=='generating'&&!(this.state.phase==='error'&&this.state.nativePrepared)))return;
     this.change(s=>{
-      if(s.generationKind==='reroll'){s.phase='host-action';s.frozen=null;s.operation=null;}
+      const reroll=s.generationKind==='reroll';
+      if(reroll){s.phase='host-action';s.frozen=null;s.operation=null;}
       else s.phase='error';
-      s.generationKind=null;s.error=String(error).slice(0,500);
-      delete s.moneyBaseline;
+      s.generationKind=null;
+      rememberFailure(s,error,notice || (reroll?'重 Roll 失败，原回复已保留。':'本轮生成失败，行动已保留，请房主查看提示后重试。'));
+      if(!preserveNative){delete s.moneyBaseline;delete s.nativePrepared;}
     });
   }
-  commit(attemptId, raw) {
+  // A late diagnostic belongs to the host's current error only. It is
+  // never a second room transaction or a message to the other seats.
+  explainFailure(attemptId,notice,detail) {
+    const state=this.state;
+    if(state.attemptId!==attemptId||!['error','host-action'].includes(state.phase)||state.error!==notice)return false;
+    localFailures.set(state,{notice,detail});
+    return true;
+  }
+  commit(attemptId, raw, output) {
     if(this.state.phase!=='generating'||this.state.attemptId!==attemptId) throw new Error('生成已取消或过期');
-    text(raw,500000,'模型回复');
-    const parsed=splitReply(raw,this.state.frozen.players);
+    if(typeof raw!=='string'||!raw.trim())throw new Error('模型回复为空或无效');
+    const parsed=splitReply(raw,this.state.frozen.players,output);
     return this.change(s=>{
       const prior=s.generationKind==='reroll'?s.results.at(-1):null;
       const result={id:prior?.id??attemptId,round:prior?.round??s.round,variant:(prior?.variant??-1)+1,raw,
         story:parsed.story,players:parsed.players,actions:structuredClone(s.frozen.actions)};
       commitMoneyStatus(s,result,!!prior);
-      delete s.moneyBaseline;
-      if(prior){s.results[s.results.length-1]=result;s.operation=null;}
-      else{s.results.push(result);s.round++;}
-      s.actions=[];s.frozen=null;s.generationKind=null;s.phase='host-action';s.error='';
+      return finishRound(s,result,!!prior);
+    });
+  }
+  prepareNative(attempt,raw,integrity,output,pendingAction) {
+    if(this.state.nativePrepared||this.state.generationKind==='reroll'||!integrity)throw Error('无法准备原生回合存档');
+    // Wagers and their independently changing balances retain the existing
+    // settlement and transcript sequence in this experiment.
+    if(this.state.rpMoney||this.state.gameTable?.stake)return null;
+    const preview=new Room(this.state);
+    const result=preview.stage(()=>preview.commit(attempt,raw,output)).value;
+    const prepared={attempt,integrity,result};
+    if(pendingAction!==undefined)prepared.pendingAction=pendingAction;
+    return this.change(s=>{s.nativePrepared=prepared;return prepared;});
+  }
+  confirmNative(attempt) {
+    if(!['generating','error'].includes(this.state.phase)||this.state.attemptId!==attempt||
+       this.state.nativePrepared?.attempt!==attempt)throw Error('原生回合已取消或过期');
+    return this.change(s=>{
+      const prepared=s.nativePrepared;
+      const result=finishRound(s,prepared.result);
+      promotePreparedShares(s,prepared);
       return result;
     });
   }
@@ -282,22 +377,24 @@ export class Room {
     });
   }
   failOperation(operation,error) {
-    if(this.state.operation?.id===operation.id)this.change(s=>{s.operation=null;s.error=String(error).slice(0,500);});
+    if(this.state.operation?.id===operation.id)this.change(s=>{
+      s.operation=null;
+      rememberFailure(s,error,operation.kind==='branch'?'未能完成分支，请房主检查聊天存档。':'重 Roll 未能开始，请房主检查当前聊天。');
+    });
   }
   chat(id, command) {
     if(this.state.phase==='ended') throw new Error('房间已经结束');
     const p=this.player(id);
     if(this.state.chat.some(m=>m.id===command.id&&m.playerId===id)) return;
     return this.change(s=>{
-      const message = {id:text(command.id,80,'消息编号'),playerId:id,name:p.name,seat:p.seat,
+      const message = {id:roomLabel(command.id,'消息编号'),playerId:id,name:p.name,seat:p.seat,
         content:chatMessageText(command.content),time:Date.now()};
       s.chat.push(message);
-      s.chat=s.chat.slice(-300);
       return message;
     });
   }
   clearChat() { this.change(s=>{s.chat=[];s.chatEpoch++;}); }
-  end() { this.change(s=>{s.phase='ended';s.chat=[];s.chatEpoch++;s.error='';s.vote=null;s.operation=null;s.gameTable=null;}); }
+  end() { this.change(s=>{delete s.nativePrepared;s.phase='ended';s.chat=[];s.chatEpoch++;s.error='';s.vote=null;s.operation=null;s.gameTable=null;}); }
   visibleActions(id, actions) {
     const s=this.state;
     const viewer=s.players.find(player=>player?.id===id);
@@ -323,12 +420,16 @@ export class Room {
   }
   view(id,{chat=true,results=true}={}) {
     const s=this.state;
-    return {lockedSeats:[...(s.lockedSeats||[false,false,false,false])],capacity:(s.lockedSeats||[false,false,false,false]).filter(x=>!x).length,actionVisibility:s.actionVisibility||'public',encodeHiddenActions:privateActionMode(s.actionVisibility),id:s.id,title:s.title,revision:s.revision,phase:s.phase,round:s.round,error:s.error,chatEpoch:s.chatEpoch,
+    const from=chat&&s.players.find(p=>p?.id===id)?.chatFrom;
+    const local=id===s.players[0].id?localFailures.get(s):undefined;
+    const error=local&&local.notice===s.error?local.detail:s.error;
+    return {lockedSeats:[...(s.lockedSeats||[false,false,false,false])],capacity:(s.lockedSeats||[false,false,false,false]).filter(x=>!x).length,actionVisibility:s.actionVisibility||'public',encodeHiddenActions:privateActionMode(s.actionVisibility),id:s.id,title:s.title,revision:s.revision,phase:s.phase,round:s.round,error,chatEpoch:s.chatEpoch,
       players:s.players.map(p=>p?{id:p.id,seat:p.seat,name:p.name,description:p.description,online:p.online,ready:p.ready}:null),
       scene:publicScene(s.scene),map:s.mapDescriptor,actions:this.visibleActions(id,s.actions),members:[...s.members],
       vote:s.vote&&structuredClone(s.vote),operation:s.operation?.kind??null,branch:s.branch&&structuredClone(s.branch),
       moneyRevision:s.rpMoney?.revision??0,rpCurrency:s.rpMoney?.currency??null,
-      ...(chat?{chat:structuredClone(s.chat)}:{}),...(results?{results:this.resultViews(id)}:{})};
+      ...(chat?{chat:structuredClone(from&&from.epoch===s.chatEpoch?s.chat.slice(from.index):s.chat)}:{}),
+      ...(results?{results:this.resultViews(id)}:{})};
   }
   seats() { return this.state.players.map((p,i)=>p?{seat:p.seat,name:p.name,online:p.online,locked:!!this.state.lockedSeats?.[i]}:this.state.lockedSeats?.[i]?{seat:i,locked:true}:null); }
 }

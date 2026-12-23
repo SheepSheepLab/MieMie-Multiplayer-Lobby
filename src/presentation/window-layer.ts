@@ -18,7 +18,8 @@ export function releaseNativeWindow(panel: HTMLElement, orb: HTMLButtonElement) 
 }
 
 // Manual popovers preserve the panel's original ancestry and scoped styles.
-// From back to front: shield, current orb at its existing dock, then panel.
+// The room covers its own launcher wherever they overlap. Floating tools
+// (notably team chat) have no shield and keep their independent top layer.
 export function observeWindowLayer(host: Window, panel: HTMLElement, useShield = true): () => void {
   if (!supportsWindowLayer(panel) || panel.hasAttribute('popover')) return () => {};
   const doc = panel.ownerDocument;
@@ -68,13 +69,13 @@ export function observeWindowLayer(host: Window, panel: HTMLElement, useShield =
         shown = true;
       }
       if (nextOrb && (force || nextOrb !== orb || !nextOrb.matches(':popover-open'))) {
-        // Reinsert an already lifted panel after the orb to keep overlap covered.
         if (panel.matches(':popover-open')) panel.hidePopover();
         if (orb) lower(orb);
         orb = nextOrb;
-        lift(orb);
-      }
-      lift(panel);
+        if (useShield) lift(orb);
+        lift(panel);
+        if (!useShield) lift(orb);
+      } else lift(panel);
     } catch { close(); }
   }
   const Observer = (host as Window & {MutationObserver: typeof MutationObserver}).MutationObserver;

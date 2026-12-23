@@ -1,3 +1,4 @@
+import {createActionReceipt} from './action-receipt';
 type Escape = (value:unknown)=>string;
 type RecordData = Record<string,unknown>;
 export type ResourceItem = {name:string,kind:string,data:unknown};
@@ -93,9 +94,51 @@ function worldbook(container:HTMLElement,book:RecordData,escape:Escape){
  filter();
 }
 
-function readable(value:string,escape:Escape,code=false){
+function readable(value:string,escape:Escape){
  if(!value.trim())return '<p class="mm-reader-empty">（空）</p>';
- return code?`<pre tabindex="0">${escape(value)}</pre>`:`<div class="mm-reader-copy">${escape(value)}</div>`;
+ return `<div class="mm-reader-copy">${escape(value)}</div>`;
+}
+
+// WebKit repeatedly scans to the end of an unbroken line when wrapping a
+// multi-MiB data URI. Only lay out the selected page. Keep the original string
+// for copying and never feed the displayed fragment back to the importer.
+function codeReader(pre:HTMLElement,value:string,signal?:AbortSignal){
+ const size=8192;
+ const pages=Math.ceil(value.length/size);
+ if(pages<=1){pre.textContent=value;return;}
+ const boundary=(page:number)=>{
+  const offset=page*size;
+  return /[\uDC00-\uDFFF]/.test(value.charAt(offset))||value.charAt(offset)==='\n'&&value.charAt(offset-1)==='\r'?offset-1:offset;
+ };
+ const bar=pre.ownerDocument.createElement('div');
+ bar.className='mm-code-nav';
+ bar.innerHTML=`<button type="button">上一页</button><label><input aria-label="页码" type="text" inputmode="numeric"> / ${pages}</label><button type="button">下一页</button><button type="button">复制全部</button>`;
+ pre.before(bar);
+ const [prev,next,copy]=bar.querySelectorAll('button'),field=bar.querySelector('input')!;
+ const feedback=createActionReceipt();
+ signal?.addEventListener('abort',feedback.clear,{once:true});
+ let current=-1;
+ function show(page:number){
+  if(!Number.isSafeInteger(page)||page<0||page>=pages)page=Math.max(0,current);
+  field.value=String(page+1);
+  if(current===page)return;
+  current=page;
+  pre.textContent=value.slice(boundary(page),boundary(page+1));
+  pre.scrollTop=0;
+  prev.disabled=!page;next.disabled=page===pages-1;
+  feedback.clear();
+ }
+ prev.onclick=()=>show(current-1);
+ next.onclick=()=>show(current+1);
+ field.onchange=()=>show(Number(field.value)-1);
+ field.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();field.blur();}};
+ copy.onclick=async()=>{
+  const receipt=feedback.begin(()=>signal?.aborted?null:copy);
+  try{await pre.ownerDocument.defaultView!.navigator.clipboard.writeText(value);}
+  catch{receipt.show('复制失败','复制失败',true);return;}
+  receipt.show('已复制','全部内容已复制');
+ };
+ show(0);
 }
 
 function block(label:string,content:string){
@@ -126,10 +169,16 @@ function preset(data:RecordData,escape:Escape){
  return (prompts?block('提示词',prompts):'')+(unused?block('未使用的提示词',unused):'');
 }
 
-export function readResource(container:HTMLElement,item:ResourceItem,escape:Escape,showEmbeddedBook:boolean){
+export function readResource(container:HTMLElement,item:ResourceItem,escape:Escape,showEmbeddedBook:boolean,signal?:AbortSignal){
  const data=record(item.data);
  if(item.data==null){container.innerHTML='<p class="mm-reader-empty">暂无内容。</p>';return;}
  let preview='';
+ const code:string[]=[];
+ const source=(value:string)=>{
+  if(!value)return '<p class="mm-reader-empty">（空）</p>';
+  code.push(value);
+  return '<pre tabindex="0" data-reader-source></pre>';
+ };
  if(data){
   if(bookKinds.includes(item.kind))preview='<div data-reader-book></div>';
   if(item.kind==='角色卡'){
@@ -137,17 +186,18 @@ export function readResource(container:HTMLElement,item:ResourceItem,escape:Esca
    if(showEmbeddedBook&&record(data.character_book))preview+=block('随卡世界书','<div data-reader-book></div>');
   }
   if(item.kind==='预设')preview=preset(data,escape);
-  if(item.kind==='正则')preview=block('匹配表达式',readable(text(data.findRegex??data.find_regex),escape,true))+
-   block('替换内容',readable(text(data.replaceString??data.replace_string),escape,true));
-  if(item.kind==='脚本'&&typeof data.content==='string')preview=block('脚本源码',readable(data.content,escape,true));
+  if(item.kind==='正则')preview=block('匹配表达式',source(text(data.findRegex??data.find_regex)))+
+   block('替换内容',source(text(data.replaceString??data.replace_string)));
+  if(item.kind==='脚本'&&typeof data.content==='string')preview=block('脚本源码',source(data.content));
  }
  container.innerHTML=preview+`<details class="mm-reader-raw" ${preview?'':'open'}><summary>原始数据<i class="mm-sync-chevron" aria-hidden="true"></i></summary><pre tabindex="0"></pre></details>`;
  const book=container.querySelector<HTMLElement>('[data-reader-book]');
+ container.querySelectorAll<HTMLElement>('[data-reader-source]').forEach((pre,i)=>codeReader(pre,code[i],signal));
  if(book&&data)worldbook(book,bookKinds.includes(item.kind)?data:record(data.character_book)!,escape);
  const raw=container.querySelector<HTMLDetailsElement>('.mm-reader-raw')!;
  const fillRaw=()=>{
   const body=raw.querySelector('pre')!;
-  if(raw.open&&!body.textContent)body.textContent=JSON.stringify(item.data,null,2)??'暂无内容。';
+  if(raw.open&&!body.hasChildNodes())codeReader(body,JSON.stringify(item.data,null,2)??'暂无内容。',signal);
  };
  raw.addEventListener('toggle',fillRaw);
  fillRaw();

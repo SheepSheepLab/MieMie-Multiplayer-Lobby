@@ -1,5 +1,4 @@
-const timeoutMs = 120000;
-const idPattern = /^[a-z][a-z0-9._-]{0,63}$/i;
+const idPattern = /^[a-z][a-z0-9._-]*$/i;
 
 export function createRoundProcessors(onChange=()=>{}) {
   const registered = new Map();
@@ -7,11 +6,11 @@ export function createRoundProcessors(onChange=()=>{}) {
 
   function register(descriptor) {
     const {id,name,process,isEnabled} = descriptor ?? {};
-    if (!idPattern.test(id ?? '') || typeof name !== 'string' || !name.trim() || typeof process !== 'function') {
+    if (typeof id!=='string'||!idPattern.test(id) || typeof name !== 'string' || !name.trim() || typeof process !== 'function') {
       throw new TypeError('需要提供脚本 id、名称与处理函数');
     }
     if (registered.has(id)) throw Error('该联机脚本接口 ID 已注册');
-    const entry = {id,name:name.trim().slice(0,100),process,isEnabled};
+    const entry = {id,name:name.trim(),process,isEnabled};
     registered.set(id,entry);
     onChange();
     return () => {
@@ -52,14 +51,13 @@ export function createRoundProcessors(onChange=()=>{}) {
         if (signal.aborted) throw Error('已取消本轮同步');
         states.set(id,'running');
         update();
-        let timer, onAbort;
+        let onAbort;
         let finish, fail;
         let deferred = false;
         const completion = new Promise((resolve,reject)=>{finish=resolve;fail=reject;});
         const interruption = new Promise((_,reject)=>{
           onAbort = ()=>reject(Error('已取消本轮同步'));
           signal.addEventListener('abort',onAbort,{once:true});
-          timer = setTimeout(()=>reject(Error('等待「'+name+'」处理超时')),timeoutMs);
         });
         try {
           const work = Promise.resolve().then(()=>process(Object.freeze({
@@ -79,7 +77,6 @@ export function createRoundProcessors(onChange=()=>{}) {
           update();
           throw error;
         } finally {
-          clearTimeout(timer);
           signal.removeEventListener('abort',onAbort);
         }
         states.set(id,'done');

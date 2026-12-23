@@ -1,25 +1,21 @@
 import {closeLobbyModal,showLobbyModal} from './presentation/lobby-modal';
 import {createDialogMotion} from './presentation/dialog-motion';
+import {actionDock} from './action-dock';
 
 export function createAttachmentPreview(doc: Document) {
   const dialog = doc.createElement('dialog');
   dialog.className = 'mm-lobby mm-attachment-preview';
   dialog.setAttribute('aria-labelledby', 'mm-attachment-name');
   const panel = doc.createElement('section');
-  panel.className = 'mm-attachment-card';
+  panel.className = 'mm-attachment-card mm-lobby-dock-surface';
   const title = doc.createElement('h2');
   title.id = 'mm-attachment-name';
   const label = doc.createElement('p');
   const content = doc.createElement('div');
-  const actions = doc.createElement('footer');
-  actions.className = 'mm-attachment-actions';
-  const download = doc.createElement('a');
-  download.textContent = '下载附件';
-  const done = doc.createElement('button');
-  done.type = 'button';
-  done.textContent = '返回';
-  actions.append(download,done);
-  panel.append(title,label,content,actions);
+  panel.innerHTML = actionDock('<a>下载附件</a><button type="button" class="mm-lobby-dock-back">返回</button>');
+  const download = panel.querySelector('a')!;
+  const done = panel.querySelector('button')!;
+  panel.prepend(title,label,content);
   dialog.append(panel);
   doc.body.append(dialog);
   const motion = createDialogMotion(dialog);

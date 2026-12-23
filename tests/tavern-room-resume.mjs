@@ -7,6 +7,8 @@ const hostOrigin = process.env.MIEMIE_HOST_TAVERN ?? 'http://127.0.0.1:18831';
 const guestOrigin = process.env.MIEMIE_GUEST_TAVERN ?? 'http://127.0.0.1:18832';
 const mixed = process.env.MIEMIE_TEST_MIXED === '1';
 const testMoney = process.env.MIEMIE_TEST_RP_MONEY === '1';
+const useLargeBook=process.env.MIEMIE_TEST_LARGE_ROOM==='1';
+const totalBookEntries=42+Number(useLargeBook);
 const streamFixture = process.env.MIEMIE_TEST_STREAM === '1';
 const secretAction = '密室里的试验密令';
 const guestSecret = '来宾私下递交的暗号';
@@ -49,6 +51,25 @@ try {
   async function client(origin, isHost) {
     const page = await browser.newPage({viewport: {width: 1100, height: 950}, reducedMotion: 'reduce'});
     page.setDefaultTimeout(15000);
+    // The HTTP route below does not cover PeerJS sockets. Even if a native
+    // dialog interrupts form entry, this fixture must never use a public peer.
+    await page.addInitScript(({host,port})=>{
+      const Native=window.WebSocket;
+      window.WebSocket=new Proxy(Native,{construct(target,args,newTarget){
+        const u=new URL(args[0],location.href);
+        if(u.hostname!==host||Number(u.port)!==port){
+          console.error('QA websocket target mismatch');
+          throw new DOMException('Blocked nonfixture socket','SecurityError');
+        }
+        return Reflect.construct(target,args,newTarget);
+      }});
+    },{host:network.host,port:network.port});
+    page.on('console',m=>{
+      if(m.text()==='QA websocket target mismatch'){
+        errors.push('Unexpected signaling destination');
+        console.error('QA SIGNAL MISMATCH',isHost?'host':'guest');
+      }
+    });
     page.on('pageerror', error => errors.push(error.message));
     page.on('dialog', dialog => dialog.accept());
     if (process.env.MIEMIE_NO_POPOVER === '1') {
@@ -67,10 +88,22 @@ try {
     const dismissOnboarding = () => page.evaluate(selector => document.querySelector(selector)?.click(), onboardingSelector);
     await page.addLocatorHandler(onboarding, dismissOnboarding);
     const nativeNotice = page.locator('dialog[open].popup:not(:has(.onboarding)):has(.popup-button-ok)').last();
-    await page.addLocatorHandler(nativeNotice, () => page.evaluate(() => {
-      const dialogs=[...document.querySelectorAll('dialog[open].popup:not(:has(.onboarding))')];
-      dialogs.at(-1)?.querySelector('.popup-button-ok')?.click();
-    }), {noWaitAfter:true});
+    // A second native notice can replace the first. Await the specific dialog
+    // we acknowledged, not the last() locator which would then point at another.
+    let nativeNotices = 0;
+    await page.addLocatorHandler(nativeNotice, async () => {
+      nativeNotices++;
+      await page.evaluate(async () => {
+        const dialogs=[...document.querySelectorAll('dialog[open].popup:not(:has(.onboarding)):has(.popup-button-ok)')];
+        const current=dialogs.at(-1);
+        if(!current?.open)return;
+        const closed=new Promise(resolve=>current.addEventListener('close',resolve,{once:true}));
+        if(!current.hasAttribute('closing')){
+          dialogs.at(-1)?.querySelector('.popup-button-ok')?.click();
+        }
+        await closed;
+      });
+    }, {noWaitAfter:true});
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
       if(!isHost&&url.pathname==='/api/characters/edit-avatar')guestAvatarWrites++;
@@ -98,6 +131,12 @@ try {
       await page.waitForFunction(() => window.SillyTavern && window.TavernHelper, null, {timeout: 60000});
       await dismissOnboarding();
       await page.waitForFunction(() => !!SillyTavern.getContext().powerUserSettings?.personas);
+      // Context and extension globals appear before the native character list
+      // has finished loading. Only seed a test player after the native UI is ready.
+      await page.waitForFunction(() => {
+        const {eventSource,eventTypes}=SillyTavern.getContext();
+        return eventSource.autoFireLastArgs?.has(eventTypes.APP_READY);
+      },null,{timeout:60000});
     }
     await ready();trace('Loaded '+origin);
     await page.evaluate(async ({isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney, largeRoom}) => {
@@ -125,7 +164,13 @@ try {
             await createCard(card);
           }
           await st.selectCharacterById(c.characters.findIndex(card=>card.name===name));
-          const active=SillyTavern.getContext();await active.openCharacterChat('单人验收 '+Date.now());await SillyTavern.getContext().saveChat();
+          const target='单人验收 '+Date.now();
+          await SillyTavern.getContext().openCharacterChat(target);
+          const active=SillyTavern.getContext();
+          if(active.getCurrentChatId()!==target || active.chat[0]?.mes!=='本地测试对话。'){
+            throw Error('Guest test chat changed during setup. No extra save attempted.');
+          }
+          await active.saveChat();
         }
         return;
       }
@@ -203,7 +248,7 @@ try {
         engine.allowScopedScripts?.(SillyTavern.getContext().characters[index].avatar);
         engine.allowPresetScripts?.(engine.getCurrentPresetAPI(),fixturePreset);
       }
-    }, {isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney, largeRoom:process.env.MIEMIE_TEST_LARGE_ROOM==='1'});
+    }, {isHost, fixtureCard, fixturePreset, fixtureBooks, sideCard, cardSecret, newEngine, testMoney, largeRoom:useLargeBook});
     trace('Prepared fixture '+origin);
     const replaced=await page.evaluate(artifact=>{
       window.__lobbyBeforeAcceptanceInstall=window.__miemieMultiplayerLobbyV1;
@@ -232,8 +277,18 @@ try {
     await open();trace('Opened '+origin);
     await main.locator('.mm-persona-picker summary').click();
     await main.locator('[data-act="select-persona:miemie-test-persona.png"]').click();
-    await main.locator('[data-detail="network"] summary').click();
+    const networkPanel = main.locator('[data-detail="network"]');
+    const beforeOpen = nativeNotices;
+    await networkPanel.locator('summary').click();
+    // A native modal can take focus between pointerdown and click. Run any
+    // pending notice handler first and only repeat that interrupted disclosure.
+    await networkPanel.locator('summary').click({trial:true});
+    if(!await networkPanel.evaluate(panel=>panel.open) && nativeNotices!==beforeOpen){
+      console.log('Native notice interrupted the advanced settings disclosure');
+      await networkPanel.locator('summary').click();
+    }
     await main.locator('[data-field="network"]').fill(JSON.stringify(network));
+    assert.ok(await main.locator('[data-field="network"]').inputValue()===JSON.stringify(network),'Local network configuration was not entered');
     await main.locator('[data-detail="network"] summary').click();
     return {page, main, open, reload, click: action => main.locator('[data-act="' + action + '"]').click()};
   }
@@ -348,19 +403,28 @@ try {
         findRegex:'/共同剧情测试/g',replaceString:'成员本地规则误入联机',markdownOnly:true,trimStrings:[]});
       c.saveSettingsDebounced();
     });
+    const carrier=await guest.page.evaluate(()=>{const c=SillyTavern.getContext();return c.characters[c.characterId].avatar;});
     const before=await state(),oldCache=await roomCache();trace('Checked original data');
     await guest.main.locator('[data-field="invite"]').fill(code);
     await guest.main.locator('[data-field="password"]').fill(fixturePassword);
     await guest.click('join');
     const approval=guest.main.locator('[data-act="map-confirm"]');
     const failed=guest.main.locator('[data-act="map-retry"]');
-    await approval.or(failed).first().waitFor({timeout:process.env.MIEMIE_TEST_LARGE_ROOM==='1'?180000:30000});
-    assert.ok(await approval.isVisible(),await guest.main.innerText());
-    await approval.click();
+    const installed=guest.main.getByRole('button',{name:'房间资源',exact:true});
+    await installed.or(approval).or(failed).first().waitFor({timeout:process.env.MIEMIE_TEST_LARGE_ROOM==='1'?180000:30000});
+    assert.equal(await approval.count(),0,'Isolated resources require no second click');
+    assert.ok(await installed.isVisible(),await guest.main.innerText());
     await guest.click('close');
     const story=guest.page.locator('#chat');
     await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_RENDERED/).waitFor();
-    assert.deepEqual({...await state(),chat:before.chat},before);
+    const firstRoomCard=await guest.page.evaluate(()=>{const c=SillyTavern.getContext(),card=c.characters[c.characterId];
+      if(!c.chatMetadata.miemie_room_id||card.data.extensions.miemie_guest_room.id!==c.chatMetadata.miemie_room_id)throw Error('missing dedicated room card');
+      if(card.description||card.data.extensions.world||card.data.extensions.tavern_helper)throw Error('room content leaked');
+      return card.avatar;
+    });
+    assert.notEqual(firstRoomCard,carrier);
+    const stored={...before,cards:[...before.cards,firstRoomCard].sort()};
+    assert.deepEqual({...await state(),chat:before.chat},stored);
     assert.equal(await guest.page.evaluate(()=>!!window.__miemieFixtureCardScript),false);
     await verifySwipePickerGate(guest,true);
     await swipeHost('left');
@@ -376,10 +440,13 @@ try {
     await guest.open();
     await story.getByText(/第三个开场（房间显示）.*FIXTURE_CARD_RENDERED.*FIXTURE_PRESET_UPDATED/).waitFor();
     if(await guest.main.isVisible())await guest.click('close');
-    await guest.page.evaluate(chat=>SillyTavern.getContext().openCharacterChat(chat),before.chat);
+    await guest.page.evaluate(async ({carrier,chat})=>{
+      const c=SillyTavern.getContext();
+      await c.selectCharacterById(c.characters.findIndex(ch=>ch.avatar===carrier));
+      if(SillyTavern.getContext().getCurrentChatId()!==chat)await c.openCharacterChat(chat);
+    },{carrier,chat:before.chat});
     await guest.page.waitForFunction(()=>!document.querySelector('#send_textarea').readOnly);
     assert.doesNotMatch(await story.innerText(),/FIXTURE_CARD_RENDERED|第三个开场/);
-    const carrier=await guest.page.evaluate(()=>{const c=SillyTavern.getContext();return c.characters[c.characterId].avatar;});
     await swipeHost('left');
     await guest.page.waitForFunction(()=>new Promise(resolve=>{
       const req=indexedDB.open('miemie-multiplayer-lobby-maps',1);
@@ -407,6 +474,11 @@ try {
     for(const [control,label] of [['copy','房间邀请已复制'],['copy-full','完整邀请已复制（不含密码）']]){
       await host.click(control);
       await host.main.getByText(label,{exact:true}).waitFor();
+      const badge=host.main.locator(`[data-act="${control}"] .mm-command-badge`);
+      await badge.waitFor();
+      assert.match(await badge.innerText(),/已复制/);
+      assert.equal(await host.main.locator('.mm-command-badge').count(),1);
+      assert.equal(await host.main.locator('.mm-notice').count(),0);
       assert.equal(await dormantAction.locator('.mm-action-feedback').count(),0);
       assert.deepEqual(await dormantAction.boundingBox(),dormantBounds);
     }
@@ -453,20 +525,25 @@ try {
     const initialFooter=await sheet.locator('footer').boundingBox();
     assert.equal(await sheet.locator('.mm-sync-bar-row').count(),5);
     assert.equal(await sheet.locator('footer button').count(),1);
-    assert.equal(await sheet.getByRole('button',{name:'导入我的酒馆'}).count(),0);
-    assert.ok(await sheet.locator('footer').evaluate(node=>node.clientWidth-node.querySelector('button').clientWidth<=42));
+    assert.equal(await sheet.getByRole('button',{name:'导入到我的酒馆'}).count(),0);
+    assert.equal(await sheet.locator('.mm-lobby-dock-shell').evaluate(node=>node.clientWidth-node.querySelector('button').clientWidth),10);
     assert.ok(await host.page.locator('[data-lobby-tool="chat"]').isHidden());
     await sheet.getByRole('button',{name:/预设.*\d/}).click();
     const firstResource=sheet.locator('.mm-sync-item').first();
     const details=sheet.locator('.mm-sync-resource-detail');
     await firstResource.click();
-    await details.getByRole('button',{name:'导入我的酒馆',exact:true}).waitFor();
+    await details.getByRole('button',{name:'导入到我的酒馆',exact:true}).waitFor();
     await assertInset(details,sheet);
     const initialDetail=await details.boundingBox();
     const back=details.getByRole('button',{name:'返回',exact:true});
     const initialBack=await back.boundingBox();
-    assert.deepEqual(await details.locator('footer button').allTextContents(),['导入我的酒馆','返回']);
+    assert.deepEqual(await details.locator('footer button').allTextContents(),['返回']);
     assert.equal(await details.locator('header button').count(),0);
+    const importButton=details.getByRole('button',{name:'导入到我的酒馆',exact:true});
+    const initialImport=await importButton.boundingBox(),catalog=await details.locator('.mm-sync-detail-catalog').boundingBox();
+    assert.ok(initialImport.y+initialImport.height<=catalog.y);
+    assert.ok(Math.abs(initialImport.x-catalog.x)<1&&Math.abs(initialImport.width-catalog.width)<1);
+    assert.equal(await details.locator('.mm-scroll [data-sync-import]').count(),0);
     if(process.env.MIEMIE_SYNC_SCREENSHOTS)
       await host.main.screenshot({path:'test-results/sync-resource-detail.png'});
     const presetReader=details.locator('.mm-sync-detail-file[open] .mm-reader');
@@ -476,6 +553,7 @@ try {
     await presetReader.locator('.mm-reader-raw[open] pre').filter({hasText:'{'}).waitFor();
     assert.deepEqual(await details.boundingBox(),initialDetail);
     assert.deepEqual(await back.boundingBox(),initialBack);
+    assert.deepEqual(await importButton.boundingBox(),initialImport);
     await back.click();
     await details.waitFor({state:'hidden'});
     if(process.env.MIEMIE_SYNC_SCREENSHOTS)
@@ -513,7 +591,7 @@ try {
     await assertInset(details,sheet);
     const book=details.locator('.mm-sync-detail-file[open]');
     assert.equal(await book.count(),1);
-    await book.getByText('42 条',{exact:true}).waitFor();
+    await book.getByText(totalBookEntries+' 条',{exact:true}).waitFor();
     const worldSearch=book.getByRole('searchbox');
     const more=book.getByRole('button',{name:'显示更多条目'});
     assert.equal(await book.locator('.mm-reader-entry').count(),40);
@@ -521,9 +599,11 @@ try {
     assert.deepEqual((await entryTitles.allTextContents()).slice(0,4),['旧档案 2','站台档案','地图秘密','旧档案 1']);
     await more.click();
     await book.getByText('旧档案 40',{exact:true}).waitFor();
+    assert.equal(await book.locator('.mm-reader-entry').count(),totalBookEntries);
+    if(useLargeBook)await book.getByText('大型资源回归',{exact:true}).waitFor();
     assert.equal(await more.isVisible(),false);
     await worldSearch.fill('停用关键词40');
-    await book.getByText('1 / 42 条',{exact:true}).waitFor();
+    await book.getByText('1 / '+totalBookEntries+' 条',{exact:true}).waitFor();
     await book.locator('.mm-reader-entry>summary').press('Enter');
     await book.getByText('未启用的旧档案。',{exact:true}).waitFor();
     assert.equal(await book.getByText('已停用',{exact:true}).count(),1);
@@ -567,7 +647,7 @@ try {
         if(type==='normal'&&!dry)window.fixtureNativeRound.starts++;
       });
       c.eventSource.on(c.eventTypes.MESSAGE_RECEIVED,(index,type)=>{
-        if(type==='normal')window.fixtureNativeRound.received.push(c.chat[index]?.mes??'');
+        window.fixtureNativeRound.received.push({index,type,text:c.chat[index]?.mes??''});
       });
     });
     await host.page.evaluate(stream=>{
@@ -596,6 +676,11 @@ try {
     }}));
     await host.page.getByRole('button',{name:'复制失败诊断'}).click();
     await feedback.getByText(/诊断已复制/).waitFor();
+    const diagnosticReceipt=feedback.locator('[data-act="copy-diagnostic"] .mm-command-badge');
+    assert.equal(await diagnosticReceipt.innerText(),'已复制');
+    await diagnosticReceipt.waitFor({state:'detached',timeout:3500});
+    assert.equal(await feedback.getByRole('button',{name:'复制失败诊断',exact:true}).count(),1);
+    assert.match(await feedback.locator('.mm-notice').innerText(),/超时（524）/);
     assert.deepEqual(await dormantAction.boundingBox(),beforeCopy);
     await host.page.setViewportSize({width:390,height:810});
     assert.ok(await feedback.evaluate(el=>{
@@ -607,6 +692,7 @@ try {
     assert.equal(report.最近失败.length,1);
     assert.deepEqual(report.最近失败[0].席位,['user0','user1']);
     assert.ok(report.最近失败[0].请求);
+    assert.equal(report.最近失败[0].生成步骤,'请求传输');
     assert.equal(report.最近失败[0].传输.流式,streamFixture);
     assert.ok(!JSON.stringify(report).includes(cardSecret));
     await host.page.getByText('重试这一轮',{exact:true}).click();await guest.page.waitForFunction(()=>{
@@ -634,6 +720,13 @@ try {
     assert.equal(nativeRows.pending,0);
     assert.equal(nativeRows.events.starts,2);
     assert.equal(nativeRows.events.received.length,1);
+    // Both fixtures submit plain text. Mixed mode keeps it public and uses
+    // native send. Hidden mode projects the private action off-chat, then
+    // writes only the host's visible reply through the extension event.
+    assert.equal(nativeRows.events.received[0].type,mixed?'normal':'extension');
+    assert.equal(nativeRows.events.received[0].text,nativeRows.results[0]);
+    assert.match(nativeRows.events.received[0].text,/房主专属/);
+    if(!mixed)assert.doesNotMatch(JSON.stringify(nativeRows),/成员查看车票|房主查看车票/);
     assert.doesNotMatch(JSON.stringify(nativeRows),/来宾专属/);
     assert.ok(await guest.page.evaluate(()=>window.__roomObserverCount>0),'原生全局监听器能观察联机楼层');
     assert.equal(modelRequests.length,2);
@@ -647,7 +740,7 @@ try {
 
     await guest.page.waitForFunction(()=>!document.querySelector('.mm-isolated-dialogue')&&!document.querySelector('.mm-seat.mine'));
     await guest.page.waitForFunction(id=>SillyTavern.getContext().getCurrentChatId()===id,before.chat);
-    assert.deepEqual(await state(),before);
+    assert.deepEqual(await state(),stored);
     assert.deepEqual(await roomCache(),cached);
     const id=cached.find(key=>!oldCache.includes(key)).slice('isolated:'.length);
     const row=guest.main.locator('[data-room-row="'+id+'"]');
@@ -662,7 +755,10 @@ try {
     await archive.getByRole('heading',{name:'房间资源',exact:true}).waitFor();
     await assertInset(archive,library);
     assert.deepEqual(await archive.evaluate(node=>[getComputedStyle(node).borderTopWidth,getComputedStyle(node).borderTopColor]),syncFrame);
-    assert.equal(await guest.main.locator('.mm-main-body > footer button').count(),1);
+    // The home dock also contains Join/Create. Check the visible archive's own dock.
+    assert.equal(await archive.locator('footer button').count(),1);
+    assert.equal(await archive.getByRole('button',{name:'返回我的房间',exact:true}).isVisible(),true);
+    for(const entry of ['join','create'])assert.equal(await guest.main.locator('.mm-main-body > footer [data-act="entry:'+entry+'"]').count(),1);
     await archive.getByRole('button',{name:/对话绑定/}).click();
     await archive.getByRole('heading',{name:'对话绑定',exact:true}).waitFor();
     if(process.env.MIEMIE_SYNC_SCREENSHOTS)
@@ -677,9 +773,12 @@ try {
     const priorPersonal=await personalState();
     const resourceDialog=archive.locator('.mm-sync-resource-detail');
     const importCurrent=async(name)=>{
-      await resourceDialog.getByRole('button',{name:'导入我的酒馆',exact:true}).click();
+      await assertInset(resourceDialog,archive);
+      const bounds=await resourceDialog.boundingBox();
+      await resourceDialog.getByRole('button',{name:'导入到我的酒馆',exact:true}).click();
       await resourceDialog.getByText('已导入个人酒馆 · '+name,{exact:true}).waitFor()
         .catch(async error=>{throw Error(await resourceDialog.innerText(),{cause:error});});
+      assert.deepEqual(await resourceDialog.boundingBox(),bounds);
       await resourceDialog.getByRole('button',{name:'返回',exact:true}).click();
     };
     await archive.getByText(fixtureBooks[2],{exact:true}).click();
@@ -694,9 +793,10 @@ try {
     await archive.getByRole('button',{name:/^角色卡/}).click();
     await archive.getByText(fixtureBooks[0],{exact:true}).click();
     await resourceDialog.getByRole('heading',{name:fixtureCard,exact:true}).waitFor();
-    assert.ok(await resourceDialog.evaluate(el=>!el.classList.contains('mm-room-sheet-inset')));
+    await assertInset(resourceDialog,archive);
     assert.ok(await resourceDialog.getByText('同步测试脚本',{exact:true}).isVisible());
-    assert.deepEqual(await resourceDialog.locator('footer button').allTextContents(),['导入我的酒馆','返回']);
+    assert.deepEqual(await resourceDialog.locator('footer button').allTextContents(),['返回']);
+    assert.ok(await resourceDialog.getByRole('button',{name:'导入到我的酒馆',exact:true}).isVisible());
     assert.deepEqual((await resourceDialog.locator('.mm-reader-entry-name strong').allTextContents()).slice(0,2),['旧档案 2','站台档案']);
     await resourceDialog.locator('.mm-sync-detail-file[open]').getByRole('searchbox').fill('银色车票');
     await resourceDialog.getByText('站台档案',{exact:true}).click();
@@ -711,6 +811,21 @@ try {
     assert.equal(withCard.cards.length,priorPersonal.cards.length+1);
     assert.deepEqual(withCard.books.filter(name=>!oneBook.books.includes(name)).sort(),fixtureBooks.slice(0,2).sort());
     assert.deepEqual({...withCard,cards:oneBook.cards,books:oneBook.books},oneBook);
+    if(useLargeBook){
+      const fingerprint=page=>page.evaluate(async name=>{
+        const ctx=SillyTavern.getContext();
+        const response=await fetch('/api/worldinfo/get',{method:'POST',headers:ctx.getRequestHeaders(),body:JSON.stringify({name})});
+        if(!response.ok)throw Error('读取已保存的世界书失败 '+response.status);
+        const entries=Object.values((await response.json()).entries);
+        const bytes=new TextEncoder().encode(entries.find(e=>e.comment==='大型资源回归').content);
+        return {count:entries.length,bytes:bytes.length,sha256:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))};
+      },fixtureBooks[0]);
+      const original=await fingerprint(host.page);
+      assert.equal(original.count,totalBookEntries);
+      assert.equal(original.bytes,272*64*1024);
+      assert.deepEqual(await fingerprint(guest.page),original,'来宾导入后的大世界书应与房主内容一致');
+      trace('Verified persisted 17 MiB world entry on both hosts');
+    }
     const importedAvatar=withCard.cards.find(avatar=>!oneBook.cards.includes(avatar));
     const imported=await guest.page.evaluate(avatar=>{
       const c=SillyTavern.getContext();
@@ -722,6 +837,9 @@ try {
     await archive.getByRole('button',{name:/^预设/}).click();
     await archive.getByText('预设状态栏正则',{exact:true}).click();
     await resourceDialog.getByRole('heading',{name:fixturePreset,exact:true}).waitFor();
+    await assertInset(resourceDialog,archive);
+    if(process.env.MIEMIE_SYNC_SCREENSHOTS)
+      await guest.main.screenshot({path:'test-results/sync-archive-preset-detail.png'});
     const regexReader=resourceDialog.locator('.mm-sync-detail-file[open]');
     await regexReader.getByRole('heading',{name:'匹配表达式',exact:true}).waitFor();
     await regexReader.getByText('FIXTURE_PRESET_NEVER_MATCH',{exact:true}).waitFor();
@@ -732,6 +850,10 @@ try {
     assert.deepEqual({...withPreset,presets:withCard.presets},withCard);
     const rule=await guest.page.evaluate(name=>TavernHelper.getPreset(name).extensions.regex_scripts.find(rule=>(rule.script_name??rule.scriptName)==='预设状态栏正则'),copiedPreset);
     assert.equal(rule.find_regex??rule.findRegex,'FIXTURE_PRESET_NEVER_MATCH');
+    await archive.getByText('预设状态栏正则',{exact:true}).click();
+    await resourceDialog.getByRole('heading',{name:fixturePreset,exact:true}).waitFor();
+    await importCurrent(fixturePreset);
+    assert.deepEqual(await personalState(),withPreset,'重复导入不得创建副本或改动玩家的同名预设');
     await guest.click('library-back');
     await host.open();
     await host.click('suspend-host');
@@ -750,23 +872,44 @@ try {
     await host.page.evaluate(async()=>{await TavernHelper.createChatMessages([{role:'user',message:'候选续局历史测试'}]);});
     await host.click('entry:create');
     await host.main.locator('[data-field="title"]').fill('第二间测试房');
-    await host.main.locator('[data-field="historyMode"]').selectOption('shared');
+    assert.equal(await host.main.locator('[data-field="historyMode"]').count(),0);
     await host.click('host');
     const otherCode=await host.main.locator('.mm-invite').inputValue();
     await guest.main.locator('[data-detail="network"] summary').click();
     await guest.main.locator('[data-field="network"]').fill(JSON.stringify(network));
+    assert.ok(await guest.main.locator('[data-field="network"]').inputValue()===JSON.stringify(network),'Local guest network configuration was not entered');
     await guest.main.locator('[data-detail="network"] summary').click();
     await guest.main.locator('[data-field="invite"]').fill(otherCode);
     await guest.click('join');
-    await guest.main.locator('[data-room-character]').selectOption(carrier);
-    await guest.click('map-confirm').catch(async error=>{throw Error((await guest.main.innerText()).slice(-800),{cause:error});});
+    assert.equal(await guest.main.locator('[data-room-character]').count(),0);
+    await installed.or(approval).or(failed).first().waitFor();
+    assert.equal(await approval.count(),0);
+    assert.ok(await installed.isVisible(),await guest.main.innerText());
     await guest.page.waitForFunction(()=>SillyTavern.getContext().chat.some(m=>m.mes==='候选续局历史测试'))
       .catch(async error=>{throw Error((await guest.main.innerText()).slice(-800),{cause:error});});
     const otherId=await guest.page.evaluate(()=>SillyTavern.getContext().chatMetadata.miemie_room_id);
     assert.notEqual(otherId,id);
+    const secondRoomCard=await guest.page.evaluate(()=>{const c=SillyTavern.getContext();return c.characters[c.characterId].avatar;});
+    assert.notEqual(secondRoomCard,firstRoomCard);
+    assert.notEqual(secondRoomCard,carrier);
     await guest.click('leave');await guest.page.locator('[data-confirm-accept]').click();
     await guest.click('open:library');
-    await guest.main.locator('[data-room-row="'+otherId+'"]').getByText(/主机在线/).waitFor({timeout:35000});
+    // A fresh presence probe for each room can finish in either order. A pending
+    // check must not forbid a join. Assert both resolved states and their actions.
+    const otherRow=guest.main.locator('[data-room-row="'+otherId+'"]');
+    // The two labels must coexist. Resolving separate locators could combine
+    // a stale "offline" paint from A with B's later "online" paint.
+    const bothResolved=guest.main.locator('.mm-library-rooms')
+      .filter({has:guest.page.locator('[data-room-row="'+id+'"]').getByText('主机离线',{exact:true})})
+      .filter({has:guest.page.locator('[data-room-row="'+otherId+'"]').getByText('主机在线',{exact:true})});
+    await bothResolved.waitFor({timeout:35000});
+    const availability=await bothResolved.evaluate((list,ids)=>ids.map(key=>{
+      const row=[...list.querySelectorAll('[data-room-row]')].find(el=>el.dataset.roomRow===key);
+      return [row.querySelector('[data-available]').textContent,row.querySelector('[data-act^="resume-room:"]').disabled];
+    }),[id,otherId]);
+    assert.deepEqual(availability,[['主机离线',true],['主机在线',false]]);
+    trace('Verified simultaneous presence and resume controls for both rooms');
+    assert.equal(await otherRow.locator('[data-act^="resume-room:"]').isEnabled(),true);
     assert.equal(await row.locator('[data-act^="resume-room:"]').isEnabled(),false);
     // Rename the original single-player chat while the host stays inside the
     // room. This reproduces the failed fallback without touching personal data.
@@ -795,6 +938,9 @@ try {
     await guest.click('delete-room:'+id);await guest.page.locator('[data-confirm-accept]').click();
     await row.waitFor({state:'detached'});
     assert.deepEqual(await roomCache(),oldCache);
+    const remaining=(await state()).cards;
+    assert.ok(!remaining.includes(firstRoomCard)&&!remaining.includes(secondRoomCard));
+    assert.ok(before.cards.every(card=>remaining.includes(card)));
     await guest.page.evaluate(async({carrier,id,otherId,original})=>{
       const c=SillyTavern.getContext();
       async function read(file_name){
@@ -806,7 +952,7 @@ try {
       if(!(await read(original)).length)throw Error('原个人聊天丢失');
     },{carrier,id,otherId,original:before.chat});
     assert.equal(await guest.page.evaluate(()=>SillyTavern.getContext().characters.some(c=>c.data?.extensions?.miemie_personal_import)),true);
-    console.log('PASS isolated live Tavern: real room, selected opening, both display rules, no native import, return, reopen, leave');
+    console.log('PASS isolated live Tavern: real room, selected opening, both display rules, dedicated guest cards, return, reopen, leave, safe deletion');
   }else{
   async function join() {
     await guest.main.locator('[data-field="invite"]').fill(code);
@@ -1007,12 +1153,14 @@ try {
   await action(host).getByText('等待脚本处理后同步').waitFor();
   assert.equal(await guest.page.evaluate(()=>SillyTavern.getContext().chat.some(message=>message.extra?.miemie_lobby_result)),false);
   await host.page.evaluate(()=>window.finishFixturePolish());
-  await action(host).locator('[data-detail=history] summary').click();
-  await action(host).getByText('润色后的剧情。', {exact: true}).waitFor();
   await openRound(guest);
-  await action(guest).locator('[data-detail=history] summary').click();
-  const playerStatus = action(guest).locator('.mm-story pre');
-  assert.equal(await playerStatus.textContent(), '<status>来宾专属'+(testMoney?'\n💰持有金钱: 1650':'')+'</status>');
+  for(const player of [host,guest]){
+    assert.equal(await action(player).locator('[data-detail=history],[data-action-history],.mm-story').count(),0);
+    await player.page.waitForFunction(()=>SillyTavern.getContext().chat.some(m=>m.extra?.miemie_lobby_result&&m.mes.includes('润色后的剧情。')));
+    await action(player).locator('.mm-action-section-title h3 + [data-act^="reroll:"]').waitFor();
+  }
+  const playerStatus=await guest.page.evaluate(()=>SillyTavern.getContext().chat.find(m=>m.extra?.miemie_lobby_result).mes.match(/<status>[\s\S]*?<\/status>/)?.[0]);
+  assert.equal(playerStatus, '<status>来宾专属'+(testMoney?'\n💰持有金钱: 1650':'')+'</status>');
   assert.equal(modelRequests.length, 1);
   assert.match(JSON.stringify(modelRequests[0]), new RegExp(cardSecret));
   const actual=JSON.stringify(modelRequests[0]);
@@ -1058,7 +1206,7 @@ try {
     await guest.main.getByText('地图已同步 · 联机对话已打开').waitFor();
     await walletBalance(guest,'1150');
     await openRound(guest);
-    await action(guest).locator('[data-detail=history] summary').click();
+    assert.equal(await action(guest).locator('[data-detail=history]').count(),0);
   }
   if(process.env.MIEMIE_TEST_COLLABORATION==='1'){
     await host.page.evaluate(()=>{
@@ -1098,7 +1246,7 @@ try {
       return entry;
     });
     assert.ok(first.bytes>32768);
-    await action(guest).getByRole('button',{name:'插图.png'}).click();
+    await guest.page.locator('#chat .mm-lobby-native-attachments').getByRole('button',{name:'插图.png'}).click();
     const preview=guest.page.locator('.mm-attachment-preview:modal > .mm-attachment-card');
     assert.equal(await preview.locator('p').textContent(),first.path);
     const assetHash=()=>preview.locator('img').evaluate(async image=>{
@@ -1119,7 +1267,7 @@ try {
       wav.setUint16(34,16,true);chunk(36,'data');wav.setUint32(40,32000,true);
       return voice.forMessage().publishAttachment({path:'audio/车站/旁白.wav',file:new Blob([data],{type:'audio/wav'})});
     });
-    await action(guest).getByRole('button',{name:'旁白.wav'}).click();
+    await guest.page.locator('#chat .mm-lobby-native-attachments').getByRole('button',{name:'旁白.wav'}).click();
     assert.equal(await preview.locator('p').textContent(),narration.path);
     assert.equal(await preview.locator('audio').evaluate(async audio=>{
       const bytes=await (await fetch(audio.src)).arrayBuffer(),hash=await crypto.subtle.digest('SHA-256',bytes);
@@ -1141,7 +1289,7 @@ try {
       await c.eventSource.emit(c.eventTypes.MESSAGE_UPDATED,c.chat.indexOf(message));
       return path;
     });
-    await action(guest).getByRole('button',{name:'collaboration-fixture.png'}).click();
+    await guest.page.locator('#chat .mm-lobby-native-attachments').getByRole('button',{name:'collaboration-fixture.png'}).click();
     assert.equal(await preview.locator('p').textContent(),decodeURIComponent(native.replace(/^\//,'')));
     assert.equal(await assetHash(),first.hash);
     await preview.getByRole('button',{name:'返回'}).click();
@@ -1151,11 +1299,11 @@ try {
     await guest.main.locator('[data-act^="resume-room:"]').click();
     await guest.main.getByText('地图已同步 · 联机对话已打开').waitFor();
     await openRound(guest);
-    await action(guest).locator('[data-detail=history] summary').click();
-    await action(guest).getByRole('button',{name:'插图.png'}).click();
+    assert.equal(await action(guest).locator('[data-detail=history]').count(),0);
+    await guest.page.locator('#chat .mm-lobby-native-attachments').getByRole('button',{name:'插图.png'}).click();
     assert.equal(await assetHash(),first.hash);
     await preview.getByRole('button',{name:'返回'}).click();
-    assert.match(await action(guest).locator('.mm-story').innerText(),/扩展写回后的正文/);
+    assert.match(await guest.page.evaluate(()=>SillyTavern.getContext().chat.find(m=>m.extra?.miemie_lobby_result).mes),/扩展写回后的正文/);
     console.log('PASS collaboration registration, live status, private-status redaction, native and registered images, audio, cached media after reconnect');
   }
   const guestOriginal=await guest.page.evaluate(()=>SillyTavern.getContext().getCurrentChatId());
@@ -1185,7 +1333,12 @@ try {
     beforeBranch=await Promise.all([host,guest].map(player=>player.page.evaluate(
       ()=>SillyTavern.getContext().chat.find(message=>message.extra?.miemie_lobby_result).extra.miemie_lobby_money_revision)));
   }
-  await action(guest).locator('[data-act^="branch:"]').click();
+  const replyId=await guest.page.evaluate(()=>SillyTavern.getContext().chat.findIndex(m=>m.extra?.miemie_lobby_result));
+  const reply=guest.page.locator(`#chat > .mes[mesid="${replyId}"]`);
+  const branchButton=reply.locator('.mes_create_branch');
+  if(!await branchButton.isVisible())await reply.locator('.extraMesButtonsHint').click();
+  await branchButton.click();
+  await guest.page.getByText('发起分支投票',{exact:true}).waitFor();
   await guest.page.locator('[data-confirm-accept]').click();
   await actionClick(host,'vote:yes');
   for(const player of [host,guest])await player.page.waitForFunction(()=>{
@@ -1209,7 +1362,9 @@ try {
     }
     console.log('PASS real Tavern virtual money: writes both chats once, survives guest refresh, reroll, branch and preserves source chat');
   }
-  await action(host).locator('[data-act=action]:enabled').waitFor();
+  await action(host).locator('[data-field=action][placeholder="你准备采取什么行动？"]').waitFor();
+  assert.equal(await action(host).locator('[data-field=action]').inputValue(),'');
+  assert.ok(await action(host).locator('[data-act=action]').isDisabled());
   assert.equal(modelRequests.length,2);
   await guest.open();
   await guest.click('leave');
@@ -1218,7 +1373,7 @@ try {
   await host.main.locator('.mm-seat').nth(1).getByText('离线 · 角色保留').waitFor();
   assert.equal(await guest.main.locator('[data-act="resume-guest"]').count(), 0);
   await host.click('suspend-host');
-  await host.main.locator('.mm-entry-tabs').waitFor();
+  await host.main.locator('.mm-lobby-dock-nav').waitFor();
   await host.page.waitForFunction(()=>!document.querySelector('#send_textarea').readOnly);
   await host.click('open:library');
   assert.ok(await host.main.locator('[data-act^="resume-room:"]').isEnabled());

@@ -24,7 +24,7 @@ export function roomResources(map) {
   collect(map.globalScripts);
   return {
     assets:roomMapAssets(map),displayScripts,hostScripts,isolated:true, binding:'room:'+map.roomId, roomId:map.roomId,
-    character:map.card.data.name, opening:map.opening ?? map.card.data.first_mes ?? '',
+    character:map.card.data.name, ...(map.hasOpening===false?{hasOpening:false}:{}), opening:map.opening ?? map.card.data.first_mes ?? '',
     preset:map.preset?.name ?? '', books:[...books], links:map.links,
     rules:rules.filter(rule => rule && rule.enabled !== false && rule.disabled !== true),
   };

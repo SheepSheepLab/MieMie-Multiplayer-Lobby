@@ -4,6 +4,31 @@ import {Room} from '../src/room.mjs';
 import {Controller} from '../src/controller.mjs';
 import {prepareActionSegments} from '../src/action-segments.mjs';
 
+test('房主长正文写回更新来宾剧情版本，只分发来宾本人的状态',async()=>{
+ const store={getItem:()=>null,setItem(){}};
+ const room=Room.create({name:'房主'},'host','联机');
+ const hostId=room.state.players[0].id;
+ const guestId=room.join({name:'队友'},'guest');
+ room.ready(guestId,true);
+ room.start('bound',[]);
+ room.action(hostId,{id:'host',round:1,content:'房主行动'});
+ room.action(guestId,{id:'guest',round:1,content:'队友行动'});
+ const result=room.commit(room.beginGeneration(),'初稿<user0><status>房主状态</status></user0><user1><status>来宾状态</status></user1>');
+ const story='新'.repeat(500001);
+ const adapter={floorMessage:()=>({text:story+'\n<status>房主状态</status>',resultId:result.id,variant:0})};
+ const controller=new Controller(store,adapter);
+ Object.assign(controller,{room,myId:hostId,mode:'host',closed:false,connected:true,nativePending:new Map([[1,true]])});
+ const connection={open:true,send(frame){this.last=frame;}};
+ controller.connections.set(connection,guestId);
+ controller.sendState(connection,guestId);
+ await controller.syncNativeFloors();
+ const guest=connection.last.view.results[0];
+ assert.equal(guest.displayRevision,1);
+ assert.equal(guest.story,story);
+ assert.equal(guest.message,story+'\n\n<status>来宾状态</status>');
+ assert.doesNotMatch(guest.message,/房主状态/);
+});
+
 test('剧情只在变化时补发，旧版、重连和接管各自获得正确的完整记录',()=>{
  const store={getItem:()=>null,setItem(){}};
  const room=Room.create({name:'房主'},'host','联机','mixed');

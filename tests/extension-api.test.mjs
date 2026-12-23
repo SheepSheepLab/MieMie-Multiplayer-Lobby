@@ -47,6 +47,9 @@ test('附件只接受对应 MIME 的相对路径，并在完整校验后保存',
   assert.throws(()=>attachmentPath(path),/相对路径/);
  }
  assert.equal(attachmentPath('audio/场景/旁白.mp3'),'audio/场景/旁白.mp3');
+ const longPath=['audio',...Array.from({length:13},(_,i)=>`场景第${i}个目录`),'旁白'.repeat(100)+'.mp3'].join('/');
+ assert(longPath.length>240);
+ assert.equal(attachmentPath(longPath),longPath);
  const blobs=new Map(), requests=[];
  const store={get:async key=>blobs.get(key),put:async(key,blob)=>blobs.set(key,blob)};
  const conn={open:true,send:message=>requests.push(message)};
@@ -78,6 +81,23 @@ test('附件只接受对应 MIME 的相对路径，并在完整校验后保存',
  await guest.pump();
  assert.equal(guest.status(entry.hash),'ready');
  guest.reset(true);
+});
+
+test('第三方注册、版本、名称及当前楼层状态可越过原固定限制',()=>{
+ const result={id:'first',variant:0};
+ const room={state:{id:'room',results:[result]}};
+ const controller={room,broadcast(){},captureFloor:()=>({room,roomId:'room',branch:null,variant:0,resultId:'first',role:'host'}),isCurrentFloor:()=>true};
+ const api=createLobbyExtensionApi(controller);
+ const name='第三方脚本'.repeat(30),version='1.0.0+'+'release'.repeat(8),label='处理中'.repeat(60)+'末尾';
+ for(let i=0;i<49;i++)api.register({id:`additional-${i}`,name,version});
+ const source=api.register({id:'status-tool',name,version,capabilities:['status']});
+ assert.equal(api.list().length,50);
+ source.forMessage(0).reportStatus('working',label);
+ const last=api.list().at(-1);
+ assert.equal(last.name,name);assert.equal(last.version,version);assert.equal(last.status.label,label);
+ assert.throws(()=>api.register({id:'status-tool',name,version}),/已注册/);
+ assert.throws(()=>source.forMessage(0).reportStatus('unknown',label),/状态无效/);
+ api.dispose();
 });
 
 

@@ -16,11 +16,18 @@ const output = 'test-results/hub-' + engine.name();
 await mkdir(output, {recursive: true});
 const harness = await build({entryPoints: ['tests/browser-entry.mjs'], bundle: true, write: false});
 const server = createServer((req, res) => {
+  // The helper-only host loads the native modules, which do not expose
+  // a native prompt builder on this fixture.
+  if(req.url==='/script.js'||req.url.startsWith('/scripts/')){
+    res.writeHead(200,{'Content-Type':'text/javascript'});res.end('export {};');return;
+  }
   const script = {'/hub.js': hubScript, '/lobby.js': lobbyScript, '/guest.js': harness.outputFiles[0].contents}[req.url];
   res.setHeader('Content-Type', script ? 'text/javascript' : 'text/html');
-  res.end(script || '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><body><div id="send_form"><textarea id="send_textarea"></textarea></div></body>');
+  // Native chat mounts the composer at the bottom. A bare document places it
+  // at the top edge, directly under the fixed Hub notification control.
+  res.end(script || '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><body><main style="position:fixed;bottom:0;left:5%;width:90%"><div id="send_form"><textarea id="send_textarea"></textarea></div></main></body>');
 });
-let signalServer, browser;
+let signalServer, browser, turn;
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = 'http://127.0.0.1:' + server.address().port;
@@ -29,6 +36,13 @@ try {
     resolve();
   }));
   const network = {host: '127.0.0.1', port: signalServer.address().port, path: '/', secure: false, config: {iceServers: []}};
+  if(process.env.MIEMIE_TEST_TURN_MODULE){
+   const {default:Turn}=await import(process.env.MIEMIE_TEST_TURN_MODULE);
+   const username='fixture',credential=crypto.randomUUID();
+   turn=new Turn({listeningPort:18798,listeningIps:['127.0.0.1'],relayIps:['127.0.0.1'],authMech:'long-term',credentials:{[username]:credential},debugLevel:'NONE'});
+   turn.start();
+   network.config={iceTransportPolicy:'relay',iceServers:[{urls:'turn:127.0.0.1:18798?transport=udp',username,credential}]};
+  }
   browser = await engine.launch();
   const errors = [];
   const lobbyVersion = JSON.parse(await readFile('package.json')).version;
@@ -86,6 +100,24 @@ try {
     assert.equal(await page.locator('[data-lobby-main]').count(), 0);
   }
 
+  // TavernHelper removes the iframe synchronously. Dispatching pagehide and
+  // keeping the old realm alive misses WebKit's teardown of its microtasks.
+  for (const withHub of [true, false]) {
+    const page = await setup();
+    if (withHub) await loadScript(page, 'hub');
+    for (let i = 0; i < 2; i++) {
+      await loadScript(page, 'lobby');
+      if (withHub) await waitForRuntime(page);
+      else await page.locator('[data-lobby-main]').waitFor();
+      assert.equal(await page.locator('.mm-main').count(), 1);
+      await page.locator('iframe[data-fixture="lobby"]').evaluate(el => el.remove());
+      await page.waitForFunction(id => !window.__miemieMultiplayerLobbyV1 &&
+        !window.MieMieMultiplayerLobby && !window.__MieMieHub?.extensions.get(id), hubId, {timeout: 5000});
+      assert.equal(await page.locator('.mm-main, [data-lobby-main]').count(), 0);
+    }
+    await page.close();
+  }
+  console.log('PASS ' + engine.name() + ' detached iframe restart standalone + Hub');
   const host = await setup();
   let lobby = await loadScript(host, 'lobby');
   const native = host.locator('[data-lobby-main]');
@@ -124,12 +156,25 @@ try {
   await native.waitFor();
   await host.locator('[data-lobby-tool="chat"]').click();
   const chatWindow = host.locator('.mm-chat-window');
+  await chatWindow.locator('[data-chat-expand]').click();
   await chatWindow.locator('[data-field="chat"]').fill('保留聊天草稿');
+  await chatWindow.locator('[data-chat-collapse]').click();
   await chatWindow.locator('[data-tool-back]').click();
   await chatWindow.waitFor({state: 'hidden'});
   await native.click();
   await host.locator('.mm-main[data-surface-state="open"][data-presentation="native"]').waitFor();
   assert.equal(await panel.locator('.mm-invite').inputValue(), code);
+  // A native launcher stays reachable beside a wide panel, but it must
+  // not steal input from the same panel when that panel fills the screen.
+  await host.setViewportSize({width:390,height:844});
+  await host.waitForFunction(()=>document.querySelector('.mm-main').getBoundingClientRect().width<=390);
+  assert.equal(await native.evaluate(orb=>{
+    const b=orb.getBoundingClientRect();
+    const hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);
+    return !!hit?.closest('.mm-main');
+  }),true,'the room panel covers the launcher on a narrow screen');
+  await host.setViewportSize({width:1100,height:920});
+  await host.waitForFunction(()=>document.querySelector('.mm-main').getBoundingClientRect().width>390);
 
   const guest = await setup();
   await guest.addScriptTag({url: base + '/guest.js'});
@@ -153,6 +198,7 @@ try {
   await guest.waitForFunction(() => c.view?.phase === 'actions');
   await guest.evaluate(() => c.send('action', {content: '协助调查'}));
   await inline.locator('.mm-generating').waitFor();
+  await host.waitForFunction(()=>typeof window.finishGeneration==='function');
   assert.deepEqual(await host.evaluate(() => testHooks()), [1, 2]);
   await inline.screenshot({path: output + '/action.png'});
 
@@ -207,5 +253,6 @@ try {
   await browser?.close();
   server.close();
   signalServer?.close();
+  turn?.stop();
 }
 process.exit(0);

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {EventEmitter} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import {Controller} from '../src/controller.mjs';
 import {Room} from '../src/room.mjs';
 import {openPeer,identity} from '../src/transport.mjs';
+import {gameProtocol} from '../src/games/table.mjs';
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const storage=()=>{const map=new Map();return {getItem:k=>map.get(k)||null,setItem:(k,v)=>map.set(k,v)};};
 const adapter={cancel(){},hostChat:()=>({binding:'0:bound'})};
@@ -22,8 +23,116 @@ test('stale creation failure cannot close a newer room',async()=>{
 });
 test('openPeer removes startup handlers after opening so later recoverable errors do not destroy active peer',async()=>{
  let p;class Peer extends FakePeer {constructor(){super();p=this;}}
- const opening=openPeer('test',{},0,Peer);p.emit('open');assert.equal(await opening,p);assert.equal(p.listenerCount('open'),0);assert.equal(p.listenerCount('error'),0);
+ const opening=openPeer('test',{},undefined,Peer);p.emit('open');assert.equal(await opening,p);assert.equal(p.listenerCount('open'),0);assert.equal(p.listenerCount('error'),0);
  p.on('error',()=>{});p.emit('error',{type:'peer-unavailable'});assert.equal(p.destroyed,undefined);
+});
+
+test('棋局在 ICE 中断时冻结时间，同链恢复或原凭据重进不会扣除等待时间',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date'],now:0});
+ const key=await identity(),peer=new FakePeer(),token='test-guest-credential-0000000001';
+ peer.id='miemie-lobby-v3-123456';
+ const controller=new Controller(storage(),adapter,()=>{},{identity:async()=>key,allocatePeer:async()=>({peer,code:'123456'})});
+ class Connection extends EventEmitter {
+  open=true;
+  send(frame){this.emit('sent',frame);}
+  close(){if(this.deferClose){this.closeRequested=true;}else this.finishClose();}
+  finishClose(){if(this.open){this.open=false;this.emit('close');}}
+ }
+ async function connectGuest(){
+  const connection=new Connection();
+  peer.emit('connection',connection);
+  for(const [message,type]of [[{type:'hello3',nonce:'n'.repeat(32)},'challenge3'],[{type:'auth3',proof:''},'welcome3']]){
+   const reply=once(connection,'sent');
+   connection.emit('data',message);
+   assert.equal((await reply)[0].type,type);
+   await new Promise(resolve=>setImmediate(resolve));
+  }
+  connection.emit('data',{type:'join',profile:{name:'来宾'},token,gameProtocol});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(controller.connections.has(connection));
+  return connection;
+ }
+ try{
+  await controller.host({name:'房主'},'象棋 ICE 断线');
+  const connection=await connectGuest(),guest=controller.connections.get(connection),host=controller.myId;
+  const command=(id,action,fields={})=>{
+   const table=controller.room.state.gameTable;
+   return controller.hostGameCommand(id,{action,tableId:table?.id??null,revision:table?.revision??0,...fields});
+  };
+  await command(host,'open',{game:'xiangqi'});
+  await command(host,'ready',{ready:true});
+  await command(guest,'ready',{ready:true});
+  await command(host,'start');
+  await command(host,'play',{from:54,to:45});
+  assert.equal(controller.gameView.chessClock.freeUntil,30000);
+  t.mock.timers.tick(2000);
+  connection.emit('iceStateChanged','disconnected');
+  assert.equal(controller.gameView.chessClock.freeUntil,null);
+  assert.equal(controller.gameView.chessClock.freeLeft,28000);
+  assert.equal(controller.gameView.seats[1].online,false);
+  assert.equal(controller.gameView.seats[1].offlineUntil,null);
+  assert.equal(controller.room.player(guest).online,true);
+  assert.throws(()=>command(guest,'play',{from:27,to:36}),/请等棋友重新连接/);
+  assert.throws(()=>command(host,'draw'),/请等棋友重新连接/);
+  const paused=controller.room.state.gameTable;
+  const deniedMove=once(connection,'sent');
+  connection.emit('data',{type:'game-command',action:'play',requestId:'late-move',tableId:paused.id,
+   revision:paused.revision,round:paused.round,from:27,to:36});
+  assert.match((await deniedMove)[0].message,/请等棋友重新连接/);
+  const deniedDraw=once(connection,'sent');
+  connection.emit('data',{type:'game-command',action:'draw',requestId:'late-draw',tableId:paused.id,
+   revision:paused.revision,round:paused.round});
+  assert.match((await deniedDraw)[0].message,/请等棋友重新连接/);
+  assert.equal(controller.gameView.match.ply,1);
+  assert.equal(controller.gameView.match.drawOffer,null);
+  t.mock.timers.tick(40000);
+  assert.deepEqual(controller.gameView.chessClock.bank,[180000,180000]);
+  connection.emit('iceStateChanged','completed');
+  assert.equal(controller.gameView.chessClock.freeUntil,70000);
+  assert.equal(controller.gameView.seats[1].online,true);
+
+  t.mock.timers.tick(1000);
+  connection.emit('iceStateChanged','disconnected');
+  t.mock.timers.tick(3000);
+  connection.close();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(controller.room.player(guest).online,false);
+  assert.equal(controller.gameView.seats[1].offlineUntil,106000);
+  assert.equal(controller.gameView.chessClock.freeLeft,27000);
+
+  t.mock.timers.tick(5000);
+  const resumed=await connectGuest();
+  assert.equal(controller.connections.get(resumed),guest);
+  assert.equal(controller.gameView.chessClock.freeUntil,78000);
+  assert.deepEqual(controller.gameView.chessClock.bank,[180000,180000]);
+  assert.equal(controller.gameView.match.ply,1);
+  await command(guest,'play',{from:27,to:36});
+  assert.equal(controller.gameView.match.ply,2);
+
+  t.mock.timers.tick(1000);
+  resumed.emit('iceStateChanged','disconnected');
+  assert.equal(controller.gameView.chessClock.freeLeft,29000);
+  resumed.deferClose=true;
+  t.mock.timers.tick(3000);
+  const replacement=await connectGuest();
+  assert.equal(resumed.open,true);
+  assert.equal(resumed.closeRequested,true);
+  assert.equal(controller.connections.has(resumed),false);
+  assert.equal(controller.connections.get(replacement),guest);
+  assert.equal(controller.gameView.chessClock.freeUntil,84000);
+  assert.equal(controller.gameView.seats[1].online,true);
+
+  resumed.emit('iceStateChanged','connected');
+  resumed.emit('iceStateChanged','disconnected');
+  resumed.finishClose();
+  resumed.emit('iceStateChanged','disconnected');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(controller.chessInterruptedConnections.has(resumed),false);
+  assert.equal(controller.room.player(guest).online,true);
+  assert.equal(controller.gameView.chessClock.freeUntil,84000);
+  assert.equal(controller.gameView.seats[1].offlineUntil,null);
+  assert.equal(controller.gameView.match.ply,2);
+ }finally{controller.close();}
 });
 
 test('全员准备倒计时可以取消、重启、提前开始，并只启动一次',async t=>{

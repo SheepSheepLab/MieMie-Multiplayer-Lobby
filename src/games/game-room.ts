@@ -12,13 +12,17 @@ import {legalTargets} from './xiangqi.mjs';
 import {jieqiTargets} from './jieqi.mjs';
 import {createGameSound, type SoundEvent} from './sound';
 import {cardSurface, privateHand, type CardMatch, type CardSurface} from './card-table';
-import {rankLabels} from './cards.mjs';
+import {rankLabels,rankOf,suitOf,suits} from './cards.mjs';
 import type {HoldemMatch, BlackjackMatch} from './chip-table';
 import {classicCardStyles} from './table-art';
 import boardInk from './assets/lxgw-wenkai-tc-game-glyphs.ttf';
-import {formatMoney,stakeLimit} from './rp-money.mjs';
+import {formatMoney,stakeSettings} from './rp-money.mjs';
 import {isGameAvailable,tableCapacity} from './table.mjs';
 import {tableSide} from './table-layout';
+import tableOverlayStyles from './table-overlays.css';
+import {tableHudDetails,tableHudDoraStyles} from './table-hud-details';
+import {mountTableSoundNotice,tableRulesMarkup} from './table-overlays';
+import tableReadyStyles from './table-ready.css';
 
 type Seat = {id:string; name:string; online:boolean; ready:boolean; offlineUntil:number|null};
 type Person = {id:string; name:string};
@@ -32,7 +36,7 @@ type Currency = {base:string;units:{name:string;rate:number}[]};
 type Stake = {amount:number;currency:Currency;max:number;scale:number;locked:number;delta:number|null;
   mine:{balance:number|null;reason:string}|null};
 type Table = {
-  id:string; revision:number; turnDeadline?:number|null; chessClock?:{freeUntil:number|null;bank:number[]}; canReplay?:boolean; game:Game; arena:boolean; phase:'seating'|'playing'|'finished'; round:number;
+  id:string; revision:number; turnDeadline?:number|null; chessClock?:{freeUntil:number|null;bank:number[]}; canReplay?:boolean; game:Game; aiFill?:boolean; arena:boolean; phase:'seating'|'playing'|'finished'; round:number;
   seats:(Seat|null)[]; spectators:Seat[]; waiting:boolean; participants:Person[]; result:{
     winners:number[]; losers:number[]; reason:string; rotation:{in:string;out:string}[];
     points?:number[]; spring?:boolean; nextDealer?:number; dealerChange?:boolean;
@@ -62,6 +66,7 @@ const catalogTitles = {
   sichuan:{name:'四川麻将',range:'4 人',style:'血战到底',art:['萬','筒']},
   riichi:{name:'日本麻将',range:'4 人',style:'立直 · 东风场',art:['東','發']},
 };
+const tableKind=(table:Table)=>table.arena?'擂台':table.aiFill?'练习桌':'好友桌';
 const chessMatch = (table:Table) => table.match && 'board' in table.match && !('family' in table.match) ? table.match : null;
 const cardMatch = (table:Table) => table.match && 'counts' in table.match && !('family' in table.match) ? table.match : null;
 const holdemMatch = (table:Table) => table.match && 'family' in table.match && table.match.family==='holdem' ? table.match : null;
@@ -118,33 +123,38 @@ const stakeAmount=(draft:StakeDraft)=>{
   return /^\d+$/.test(value)?Number(value):NaN;
 };
 
-function limitLabel(game:Game,draft:StakeDraft,currency:Currency|null) {
+function stakePreview(game:Game,draft:StakeDraft,currency:Currency|null) {
   const amount=stakeAmount(draft);
-  return Number.isSafeInteger(amount)&&amount>0&&amount<=1_000_000_000
-    ? '本桌每人最多输 '+stakeLimit(game,amount).toLocaleString('zh-CN')+(currency?.base||draft.base.trim()||' 最小单位')
-    : '请输入正整数本金';
+  if(Number.isNaN(amount)||amount<=0)return {valid:false,text:'请输入正整数本金'};
+  try {
+    const stake=stakeSettings(game,{stake:{amount,base:draft.base,rates:draft.rates}},currency);
+    return {valid:true,text:'本桌每人最多输 '+stake.max.toLocaleString('zh-CN')+(stake.currency.base||' 最小单位')};
+  } catch(error) {
+    return {valid:false,text:error instanceof Error?error.message:'请检查本金和币种换算'};
+  }
+}
+
+function setupSwitch(act:string,label:string,detail:string,checked:boolean){
+  return `<label class="gm-set-row"><span class="gm-set-copy"><strong>${label}</strong><small>${detail}</small></span>
+    <button type="button" class="gm-switch" data-game-act="${act}" role="switch" aria-label="${label}" aria-checked="${checked}"></button></label>`;
 }
 
 function stakeForm(game:Game,draft:StakeDraft,currency:Currency|null) {
-  return `<div class="mm-gm-stake-setup">
-    <button type="button" data-game-act="stake" class="mm-gm-arena" role="switch" aria-checked="${draft.enabled}">
-      <span><strong>RP 虚拟金钱</strong><small>使用联机对话状态栏中的角色余额。</small></span><i aria-hidden="true"></i></button>
-    ${draft.enabled?`<div class="mm-gm-wager-form">
-      <div class="mm-gm-stake-picks" role="group" aria-label="选择本金">${[100,500,1000,'custom'].map(value=>
-        gameButton('stake:'+value,value==='custom'?'自定义':String(value),{attrs:`aria-pressed="${draft.choice===value}"`})).join('')}</div>
-      ${draft.choice==='custom'?`<label for="mm-stake-amount">自定义本金</label><input id="mm-stake-amount" data-stake-field="amount" inputmode="numeric"
-        maxlength="10" value="${escape(draft.amount)}" placeholder="按最小币种填写">`:''}
-      <small data-stake-limit>${escape(limitLabel(game,draft,currency))}</small>
-      <details class="mm-gm-rules" data-detail="stake-currency"><summary>币种与换算</summary>
-        ${currency?`<p>本对话的最小币种为 ${escape(currency.base||'无单位数值')}。</p>
-          ${currency.units.filter(unit=>unit.rate>1).map(unit=>`<p>1 ${escape(unit.name)} = ${unit.rate} ${escape(currency.base)}</p>`).join('')}`
-          :`<label for="mm-stake-base">最小币种</label><input id="mm-stake-base" data-stake-field="base" maxlength="16"
-              value="${escape(draft.base)}" placeholder="例如铜币，纯数字状态栏可留空">
-            <label for="mm-stake-rates">换算关系</label><textarea id="mm-stake-rates" data-stake-field="rates" rows="3" maxlength="450"
-              placeholder="1 金币 = 10 银币&#10;1 银币 = 10 铜币">${escape(draft.rates)}</textarea>
-            <p>每行一种换算。首次开打后，本联机对话使用同一币制。</p>`}
-      </details></div>`:''}
-    </div>`;
+  const toggle=setupSwitch('stake','RP 虚拟金钱','使用联机对话状态栏中的角色余额。',draft.enabled);
+  if(!draft.enabled)return toggle;
+  const preview=stakePreview(game,draft,currency);
+  return toggle+`<div class="gm-wager-drawer">
+    <div class="gm-stake-pills" role="group" aria-label="选择本金">${[100,500,1000,'custom'].map(value=>
+      gameButton('stake:'+value,value==='custom'?'自定义':String(value),{attrs:`class="gm-stake-pill" aria-pressed="${draft.choice===value}"`})).join('')}</div>
+    ${draft.choice==='custom'?`<label class="gm-wager-field"><span class="gm-wager-label">自定义本金</span><input class="gm-wager-input" id="mm-stake-amount" data-stake-field="amount" inputmode="numeric" value="${escape(draft.amount)}" placeholder="按最小币种填写"></label>`:''}
+    <small class="gm-stake-note" role="status" data-stake-limit data-valid="${preview.valid}">${escape(preview.text)}</small>
+    <details class="gm-currency-details" data-detail="stake-currency"><summary>币种与换算</summary><div class="gm-currency-body">
+      ${currency?`<p class="gm-currency-hint">本对话的最小币种为 ${escape(currency.base||'无单位数值')}。</p>
+        ${currency.units.filter(unit=>unit.name!==currency.base).map(unit=>`<p class="gm-currency-hint">1 ${escape(unit.name)} = ${escape(unit.rate)} ${escape(currency.base)}</p>`).join('')}`
+        :`<label class="gm-wager-field"><span class="gm-wager-label">最小币种</span><input class="gm-wager-input" id="mm-stake-base" data-stake-field="base" value="${escape(draft.base)}" placeholder="例如铜币，纯数字状态栏可留空"></label>
+          <label class="gm-wager-field"><span class="gm-wager-label">换算关系</span><textarea class="gm-wager-textarea" id="mm-stake-rates" data-stake-field="rates" rows="3" placeholder="1 金币 = 10 银币&#10;1 银币 = 10 铜币">${escape(draft.rates)}</textarea></label>
+          <p class="gm-currency-hint">每行一种换算。首次开打后，本联机对话使用同一币制。</p>`}
+    </div></details></div>`;
 }
 
 function stakeResult(stake?:Stake|null){
@@ -156,7 +166,7 @@ function stakeResult(stake?:Stake|null){
 
 function stakePanel(stake:Stake,playing:boolean) {
   const unit=stake.currency.base;
-  const exchange=stake.currency.units.filter(entry=>entry.rate>1);
+  const exchange=stake.currency.units.filter(entry=>entry.name!==stake.currency.base);
   const name=(number:number)=>escape(formatMoney(number,stake.currency));
   const settlement=stake.delta===null?'':stake.delta===0?'本局未扣款':(stake.delta<0?'−':'+')+name(Math.abs(stake.delta));
   return `<section class="mm-gm-wager" aria-label="RP 金钱押注">
@@ -206,7 +216,7 @@ function seatCard(seat:Seat|null, index:number, table:Table) {
   const emblem = chessGame(table) ? index===0?'帥':'將' : Array.from(seat?.name.trim()??'')[0]??'·';
   const name=escape(seat?.name??'等待入座');
   const hiddenCards=playing&&!mine&&seat?.online&&(cards?.counts[index]||holdem&&!holdem.folded[index]||blackjack&&index!==blackjack.dealer);
-  return `<div class="mm-xq-seat ${index === 0 ? 'red' : 'black'}" ${turn?'data-moving':''} ${mine?'data-mine':''}
+  return `<div class="mm-xq-seat ${index === 0 ? 'red' : 'black'}" ${turn?'data-moving aria-current="true"':''} ${mine?'data-mine':''}
     data-table-seat="${index}" data-table-side="${tableSide(index,table.mySeat,table.seats.length)}" title="${name}">
     <span class="mm-xq-seat-emblem" aria-hidden="true">${escape(emblem)}</span>
     <span class="mm-table-seat-name"><strong>${name}</strong><small>${role}${mine?' · 你':''}</small></span>
@@ -268,27 +278,18 @@ function resultHtml(table:Table) {
 
 function catalog(state:Snapshot, picked:Game, exchange:boolean,draft:StakeDraft,aiFill:boolean) {
   const disabled = !state.isHost||!state.connected||state.busy;
-  const capacity=tableCapacity(picked,state.onlineCount);
-  const remaining=capacity-state.onlineCount;
-  const tableLabel=aiFill?'AI 自动补齐空位':remaining>0?`${capacity} 人桌 · 还差 ${remaining} 人`:
-    `${capacity} 人桌${remaining<0?` · ${-remaining} 人可观战`:''}`;
   return `<div class="mm-gm-catalog">
-    <div class="mm-gm-games" role="group" aria-label="选择游戏">
-    ${Object.entries(catalogTitles).filter(([id])=>isGameAvailable(id)).map(([id,item])=>`<button type="button" class="mm-gm-feature" data-game-act="choose:${id}"
+    <div class="gm-grid" role="group" aria-label="选择游戏">
+    ${Object.entries(catalogTitles).filter(([id])=>isGameAvailable(id)).map(([id,item])=>`<button type="button" class="gm-tile" data-game-act="choose:${id}"
       data-game-card="${id}" aria-pressed="${id===picked}" ${disabled?'disabled':''}>
-      <span class="mm-gm-feature-art" aria-hidden="true"><i>${item.art[0]}</i><i>${item.art[1]}</i></span>
+      <span class="gm-check" aria-hidden="true"></span><span class="gm-art" data-kind="${id==='xiangqi'||id==='jieqi'?'chess':mahjongGame(id as Game)?'mahjong':'card'}" data-red="${id==='landlord'||id==='fast'}" aria-hidden="true"><i>${item.art[0]}</i><i>${item.art[1]}</i></span>
       <span><strong>${item.name}</strong><small>${item.range} · ${item.style}</small></span>
     </button>`).join('')}
     </div>
-    ${state.isHost?`
-      ${picked==='sichuan'?`<button type="button" data-game-act="exchange" class="mm-gm-arena" role="switch" aria-checked="${exchange}">
-      <span><strong>换三张</strong><small>定缺前从手牌选三张同门牌交换。</small></span><i aria-hidden="true"></i></button>`:''}
-      <button type="button" data-game-act="ai-fill" class="mm-gm-arena" role="switch" aria-checked="${aiFill}">
-      <span><strong>AI 填补空位</strong><small>练习桌按游戏积分结算</small></span><i aria-hidden="true"></i></button>
-      ${aiFill?'':stakeForm(picked,draft,state.currency)}
-      <div class="mm-gm-open">
-      <span>${tableLabel}</span>
-      ${gameButton('open','开桌',{primary:true,disabled})}</div>`
+    ${state.isHost?`<div class="gm-settings-card">
+      ${picked==='sichuan'?setupSwitch('exchange','换三张','定缺前从手牌选三张同门牌交换。',exchange):''}
+      ${setupSwitch('ai-fill','AI 填补空位','练习桌按游戏积分结算',aiFill)}
+      ${aiFill?'':stakeForm(picked,draft,state.currency)}</div>`
       :'<p class="mm-gm-hint">等待房主开桌，开桌后自动安排座位。</p>'}
   </div>`;
 }
@@ -317,17 +318,27 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   const doc = host.document, dialog = doc.createElement('dialog');
   dialog.className = 'mm-lobby mm-game-dialog';
   dialog.setAttribute('aria-labelledby', 'mm-game-heading');
-  dialog.innerHTML = `<style>@font-face{font-family:MieMieBoardInk;src:url("${boardInk}") format("truetype");font-weight:700;font-display:swap}${classicCardStyles}</style><header class="mm-gm-head">
+  dialog.innerHTML = `<style>@font-face{font-family:MieMieBoardInk;src:url("${boardInk}") format("truetype");font-weight:700;font-display:swap}${classicCardStyles}${tableOverlayStyles}${tableHudDoraStyles}${tableReadyStyles}</style><header class="mm-gm-head">
     <div><h2 id="mm-game-heading" tabindex="-1">游戏室</h2><p data-game-subtitle></p></div>
-    <button type="button" data-game-act="sound" aria-pressed="false">音效</button>
+    <button type="button" data-game-act="sound" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path class="mm-audio-wave" d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/><path class="mm-audio-muted" d="m16 9 6 6m0-6-6 6"/></svg><span>音效</span></button>
     </header>
+    <div class="mm-table-hud" data-game-hud hidden>
+      <div class="mm-hud-left"><div class="mm-hud-title"><strong></strong><small><span class="mm-hud-round"></span><span class="mm-hud-kind"></span></small></div></div>
+      <div class="mm-hud-center"><div class="mm-hud-extra-center" hidden></div><div class="mm-hud-bottom" role="group" hidden><span>底牌</span><span class="mm-hud-mini-cards"></span></div><span class="mm-hud-stat" hidden></span><div class="mm-hud-extra-right" hidden></div></div>
+      <div class="mm-hud-right"><div class="mm-hud-tools">
+        <button type="button" data-game-act="table-rules" aria-haspopup="dialog" aria-expanded="false">规则</button>
+        <span class="mm-hud-menu"></span>
+      </div></div>
+    </div>
     <div class="mm-scroll mm-gm-body"></div>
     <div class="mm-gm-error" role="status" hidden></div>
     <footer class="mm-gm-footer">
       <button type="button" data-game-act="hide">
+        <svg class="mm-table-back" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="m11 5-7 7 7 7M4 12h16"/></svg>
         <span class="mm-gm-turn-icon" hidden>${toolIcon('action')}</span>
         <span class="mm-gm-footer-label">收起游戏室</span>
         <span class="mm-gm-turn-hint" hidden>轮到你行动</span>
+        <span class="mm-gm-footer-copy" aria-hidden="true"><span class="mm-hud-rp-lead">轮到你行动 · </span>返回剧情</span>
         <span class="mm-gm-turn-flash" aria-hidden="true">
           <span class="mm-gm-flash-bloom"></span>
           <span class="mm-gm-flash-core"></span>
@@ -339,6 +350,30 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   const title = dialog.querySelector<HTMLElement>('#mm-game-heading')!;
   const subtitle = dialog.querySelector<HTMLElement>('[data-game-subtitle]')!;
   const soundToggle = dialog.querySelector<HTMLButtonElement>('[data-game-act="sound"]')!;
+  const soundNotice = mountTableSoundNotice(host,dialog);
+  const hud=dialog.querySelector<HTMLElement>('[data-game-hud]')!;
+  const hudRules=hud.querySelector<HTMLButtonElement>('[data-game-act="table-rules"]')!;
+  const hudTitle=hud.querySelector<HTMLElement>('.mm-hud-title')!;
+  const hudName=hudTitle.querySelector('strong')!, hudRound=hudTitle.querySelector('.mm-hud-round')!;
+  const hudKind=hudTitle.querySelector('.mm-hud-kind')!;
+  const hudBottom=hud.querySelector<HTMLElement>('.mm-hud-bottom')!;
+  const miniCards=hudBottom.querySelector('.mm-hud-mini-cards')!;
+  const hudExtraCenter=hud.querySelector<HTMLElement>('.mm-hud-extra-center')!,hudExtraRight=hud.querySelector<HTMLElement>('.mm-hud-extra-right')!;
+  let extraCenterMarkup='',extraRightMarkup='';
+  const hudSize=new host.ResizeObserver(([entry])=>{
+    if(entry.contentRect.height)dialog.style.setProperty('--mm-hud-block-size',entry.contentRect.height+'px');
+  });
+  hudSize.observe(hud);
+  const hudStat=hud.querySelector<HTMLElement>('.mm-hud-stat')!;
+  const hudMenu=hud.querySelector<HTMLElement>('.mm-hud-menu')!;
+  const catalogHead=soundToggle.parentElement!;
+  const soundLabel=soundToggle.querySelector('span')!;
+  const openButton=doc.createElement('button');
+  openButton.type='button';
+  openButton.className='gm-dock-open';
+  openButton.dataset.gameAct='open';
+  openButton.innerHTML='<span></span><small></small>';
+  const openLabel=openButton.querySelector('span')!, openInfo=openButton.querySelector('small')!;
   const body = dialog.querySelector<HTMLElement>('.mm-gm-body')!;
   const error = dialog.querySelector<HTMLElement>('.mm-gm-error')!;
   const footerButton = dialog.querySelector<HTMLButtonElement>('.mm-gm-footer button')!;
@@ -364,15 +399,21 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   let tableMenuOpen=false, tableRulesOpen=false;
   let audioFailed=false;
   let rulesExit:ReturnType<typeof createDialogMotion>|undefined;
+  function syncSoundControl() {
+    const enabled=!sound.muted();
+    soundToggle.setAttribute('aria-pressed',String(enabled));
+    soundToggle.setAttribute('aria-label',audioFailed?'恢复牌桌音效':'牌桌音效');
+    soundLabel.textContent=enabled ? (audioFailed?'点击恢复声音':'音效开启') : '音效已关闭';
+  }
   function audioStatus(status:string,failed:boolean){
     soundToggle.title=status;
     audioFailed=failed;
-    if(!sound.muted())soundToggle.textContent=failed?'点击恢复声音':'音效开启';
+    syncSoundControl();
   }
   function clearDesk(){
     desk?.destroy();desk=undefined;
     mahjongDesk?.destroy();mahjongDesk=undefined;
-    deskId='';deskMenuMarkup='';readyMarkup='';
+    deskId='';readyMarkup='';
     audioFailed=false;soundToggle.removeAttribute('title');
   }
   let chosenCards = new Set<number>();
@@ -395,18 +436,22 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   }
 
   function readyPanel(table:Table,slot=false){
-    if(!isGameAvailable(table.game))return `<div class="mm-table-ready"><span>该游戏暂停开放</span>
+    const placement=slot?'slot="table-ready"':'';
+    if(!isGameAvailable(table.game))return `<div class="mm-table-ready" ${placement}><span>该游戏暂停开放</span>
       ${state?.isHost?gameButton('close','收桌'):''}</div>`;
     const seat=table.seats[table.mySeat], busy=!state?.connected||state.busy;
     const count=table.seats.filter(s=>s?.ready&&s.online).length;
-    return `<section class="mm-table-ready" aria-label="桌上准备" ${slot?'slot="table-ready"':''}>
-      <strong>等待开局</strong><small>${count} / ${table.seats.length} 席已准备</small>
-      <div>${seat?gameButton('ready',seat.ready?'取消准备':table.stake?'确认押注并准备':'准备',{primary:!seat.ready,disabled:busy||!seat.ready&&!!table.stake?.mine?.reason}):''}
-      ${state?.isHost?gameButton('start','开始对局',{primary:count===table.seats.length,disabled:busy||count!==table.seats.length}):''}</div>
+    const total=table.seats.length, allReady=count===total;
+    const ready=seat?gameButton('ready',seat.ready?'取消准备':table.stake?'确认押注并准备':'准备',{primary:!seat.ready,disabled:busy||!seat.ready&&!!table.stake?.mine?.reason}):'';
+    const start=state?.isHost?gameButton('start','开始对局',{primary:allReady,disabled:busy||!allReady}):'';
+    return `<section class="mm-table-ready" aria-label="桌上准备" data-all-ready="${allReady}" ${placement}>
+      <strong>等待开局</strong><small>${count} / ${total} 席已准备</small>
+      <span class="mm-ready-pips" aria-hidden="true">${'<i data-ready></i>'.repeat(count)}${'<i></i>'.repeat(total-count)}</span>
+      ${ready||start?`<div class="mm-ready-actions">${ready}${start}</div>`:''}
       ${state?.isHost?gameButton('close','收桌',{disabled:busy}):''}</section>`;
   }
 
-  function tableMenu(table:Table, slot=false, includeBench=slot){
+  function tableMenu(table:Table, includeBench:boolean){
     if(table.phase==='finished')return '';
     const {isHost,busy,connected}=state!;
     const disabled=busy||!connected;
@@ -437,7 +482,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     if(includeBench&&spectators)options.push('<p>观战 · '+spectators+'</p>');
     if(table.stake)options.push(stakePanel(table.stake,table.phase==='playing'));
     if(!options.length)return '';
-    return `<div class="mm-table-menu" data-table-menu ${slot?'slot="table-menu"':''}>
+    return `<div class="mm-table-menu" data-table-menu>
       <button type="button" data-game-act="table-menu" aria-label="桌上菜单" aria-controls="mm-table-menu"
         aria-expanded="false"><i aria-hidden="true"></i></button>
       <div class="mm-table-menu-panel" id="mm-table-menu" role="group" aria-label="桌上操作" hidden>
@@ -447,7 +492,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
 
   let menuExit:Animation|undefined;
   function syncTableMenu(focus=false){
-    const menu=body.querySelector('[data-table-menu]');
+    const menu=hudMenu.querySelector('[data-table-menu]');
     if(!menu){tableMenuOpen=false;return;}
     const trigger=menu.querySelector<HTMLButtonElement>('[data-game-act="table-menu"]')!;
     const panel=menu.querySelector<HTMLElement>('.mm-table-menu-panel')!;
@@ -476,12 +521,10 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     const content=game==='xiangqi'?chessRules:game==='jieqi'?jieqiRules:
       `<p>${cardRules[game]}</p>${tableExtraRules[game]?`<p>${tableExtraRules[game]}</p>`:''}`;
     const timing=chessGame(table)?chessTimingRule:'';
-    return `<div class="mm-board-rules-layer">
-      <button type="button" tabindex="-1" class="mm-board-rules-scrim" data-game-act="table-rules" aria-label="关闭规则"></button>
-      <section id="mm-board-rules" class="mm-board-rules" role="dialog" aria-label="本桌规则">
-        <header><strong>本桌规则</strong>${gameButton('table-rules','关闭',{attrs:'data-rules-close'})}</header>
-        <div class="mm-board-rules-copy" tabindex="0">${content}${timing}</div>
-      </section></div>`;
+    return `<div class="mm-board-rules-layer mm-table-rules-overlay">
+      <button type="button" tabindex="-1" class="mm-board-rules-scrim" data-game-act="table-rules" aria-hidden="true"></button>
+      ${tableRulesMarkup('mm-board-rules',catalogTitles[game].name,game,content+timing,'data-game-act="table-rules" data-rules-close')}
+    </div>`;
   }
 
   function showTable(table:Table,notice:string) {
@@ -528,19 +571,14 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       cardTable({felt:cardSurface(table.game,cards,names),hand:cards?privateHand(cards,chosenCards,canPlay(table)&&cards.stage==='cards'):''},seats,turnControls);
     const finished=table.phase==='finished';
     const waiting=waitingForReplay(table);
-    const hasClock=playing&&!offline&&connected&&isChess&&table.chessClock?.freeUntil!=null;
     return `
-      <div class="mm-board-head">
-        <div class="mm-board-title"><strong>${catalogTitles[table.game].name}</strong>
-          ${gameButton('table-rules','规则',{attrs:`aria-haspopup="dialog" aria-controls="mm-board-rules" aria-expanded="${tableRulesOpen}"`})}
-          ${tableMenu(table)}</div>
+      <div class="mm-board-head" ${tableRulesOpen?'inert':''}>
         <div class="mm-board-state"><div class="mm-board-meta"><small>${table.mySeat>=0?seatName(table,table.mySeat):table.waiting?'下一局入座':'观战'}${playing?` · 第 ${table.round} 局`:''}</small>
           ${bench&&!finished?`<span class="mm-gm-queue" title="${bench}">${table.arena?'擂台等候':'观战'} · ${bench}</span>`:''}</div>
-          ${!finished?`<div class="mm-gm-status mm-board-turn" ${canPlay(table)?'data-your-turn':''}><span role="status">${notice?escape(notice):status}</span>
-            ${hasClock?'<span class="mm-board-clock" data-board-clock role="timer"></span>':''}</div>`:''}
+          ${!finished?`<div class="mm-gm-status mm-board-turn" ${canPlay(table)?'data-your-turn':''}><span role="status">${notice?escape(notice):status}</span></div>`:''}
         </div>
       </div>
-      <div class="mm-table-scene">
+      <div class="mm-table-scene" ${tableRulesOpen?'inert':''}>
         <div class="mm-board-playfield">${seatsAndTable}</div>
         ${table.phase==='seating'?readyPanel(table):''}
         ${finished?`<section class="mm-table-outcome">${resultHtml(table)}
@@ -554,7 +592,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     const table=state?.table;
     const now=Date.now();
     const seconds=(ms:number)=>Math.max(0,Math.ceil(ms/1000));
-    const indicator=body.querySelector<HTMLElement>('[data-board-clock]');
+    const indicator=hud.querySelector<HTMLElement>('[data-board-clock]');
     if(table?.chessClock) {
       const {freeUntil,bank}=table.chessClock;
       const turn=currentSeat(table);
@@ -589,50 +627,121 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     if (!width || !iconWidth) return;
     turnFlash.style.left = `${turnIcon.offsetLeft + iconWidth / 2}px`;
     const coreScale = 56 / width;
+    const onTable = hud.contains(turnFlash);
+    const initialScale = iconWidth / width;
     const timing = {duration:1120};
     footerButton.style.setProperty('--mm-gm-charge-delay', '690ms');
     footerFlash = [
       flashBloom.animate([
-        {opacity:0, transform:'scale(.8,.69)', offset:0, easing:'ease-out'},
+        {opacity:0, transform:onTable ? `scale(${initialScale},.21)` : 'scale(.8,.69)', offset:0, easing:'ease-out'},
         {opacity:1, transform:'scale(.99,1.02)', offset:.105, easing:'ease-out'},
         {opacity:.90, transform:'scale(1.02,1.08)', offset:.26, easing:'ease-in-out'},
         {opacity:.24, transform:'scale(.48,.92)', offset:.57, easing:'ease-out'},
         {opacity:0, transform:`scale(${coreScale},.66)`},
       ], timing),
       flashCore.animate([
-        {opacity:0, transform:'scale(.82,.72)', offset:0, easing:'ease-out'},
+        {opacity:0, transform:onTable ? `scale(${initialScale},.19)` : 'scale(.82,.72)', offset:0, easing:'ease-out'},
         {opacity:1, transform:'scale(1,1.03)', offset:.055, easing:'ease-in-out'},
         {opacity:.97, transform:'scale(1,.97)', offset:.25, easing:'cubic-bezier(.43,0,.30,1)'},
         {opacity:.76, transform:`scale(${coreScale},.65)`, offset:.72, easing:'ease-out'},
         {opacity:0, transform:`scale(${coreScale * .52},.44)`},
       ], timing),
       flashGlints.animate([
-        {opacity:0, transform:'scale(1.02,1)', offset:.08, easing:'ease-out'},
+        {opacity:0, transform:onTable ? `scale(${initialScale},.23)` : 'scale(1.02,1)', offset:.08, easing:'ease-out'},
         {opacity:.56, transform:'scale(.96,1)', offset:.23, easing:'ease-in-out'},
         {opacity:.66, transform:'scale(.72,.97)', offset:.46, easing:'cubic-bezier(.36,0,.4,1)'},
         {opacity:0, transform:`scale(${coreScale},.64)`, offset:.76},
         {opacity:0, transform:`scale(${coreScale},.64)`},
       ], timing),
     ];
+
+  }
+
+  function updateTableHud(table:Table|null) {
+    if (hud.hidden===!!table) {
+      hud.hidden=!table;
+      if(table){
+        hudTitle.before(footerButton.parentElement!);
+        hudMenu.before(soundToggle);
+      }else{
+        dialog.append(footerButton.parentElement!);
+        catalogHead.append(soundToggle);
+      }
+    }
+    if(!table)return;
+    const cards=cardMatch(table);
+    hudBottom.hidden=table.game!=='landlord';
+    if(!hudBottom.hidden){
+      const bottom=cards?.bottom??[],key=bottom.length?bottom.join(','):'covered';
+      if(hudBottom.dataset.cards!==key){
+        hudBottom.dataset.cards=key;
+        hudBottom.setAttribute('aria-label',bottom.length?'地主底牌':'底牌未公开');
+        miniCards.innerHTML=bottom.length?bottom.map(card=>{
+          const suit=suitOf(card),red=suit===1||suit===3||card===53;
+          return `<span class="mm-hud-mini-card${red?' is-red':''}">${suits[suit]??''}${rankLabels[rankOf(card)]}</span>`;
+        }).join(''):'<span class="mm-hud-mini-card is-back" aria-hidden="true"></span>'.repeat(3);
+      }
+    }
+    const stat=table.game==='landlord'?['倍率','×'+(cards?.multiplier||1)]
+      :table.game==='fast'?['牌堆',String(cards?.deckCount??'–')]
+      :table.game==='sevens'&&cards&&'myPenalty' in cards?['你的扣分',String(cards.myPenalty??0)]
+      :holdemMatch(table)?['盲注','1 / 2']:blackjackMatch(table)?['每手','10']:null;
+    hudStat.hidden=!stat;
+    if(stat){
+      const text=stat[0]+' '+stat[1];
+      if(hudStat.textContent!==text) hudStat.replaceChildren(doc.createTextNode(stat[0]+' '),Object.assign(doc.createElement('strong'),{textContent:stat[1]}));
+    }
+    const liveChess=chessGame(table)&&table.phase==='playing'&&state!.connected&&!table.seats.some((seat,i)=>seat&&!seat.online&&!seatDone(table,i));
+    const extra=tableHudDetails(table,liveChess&&table.chessClock?.freeUntil!=null,liveChess);
+    if(extra.center!==extraCenterMarkup){
+      hudExtraCenter.innerHTML=extra.center;hudExtraCenter.hidden=!extra.center;extraCenterMarkup=extra.center;
+    }
+    if(extra.right!==extraRightMarkup){
+      hudExtraRight.innerHTML=extra.right;hudExtraRight.hidden=!extra.right;extraRightMarkup=extra.right;
+    }
+    const menuMarkup=tableMenu(table,!chessGame(table));
+    if(menuMarkup!==deskMenuMarkup){
+      hudMenu.innerHTML=menuMarkup;
+      deskMenuMarkup=menuMarkup;
+    }
+    syncTableMenu();
   }
 
   function paint(entering = false) {
     if (!dialog.open || !state) return;
     const footerAction = state.rpTurn ? 'story' : 'hide';
-    if (footerButton.dataset.gameAct !== footerAction) {
+    const actionChanged = footerButton.dataset.gameAct !== footerAction;
+    if (actionChanged) {
       clearFooterFlash();
       footerButton.dataset.gameAct = footerAction;
-      footerLabel.textContent = state.rpTurn ? '返回剧情' : '收起游戏室';
       turnIcon.hidden = turnHint.hidden = !state.rpTurn;
-      if (state.rpTurn && !entering) playFooterFlash();
     }
-    soundToggle.setAttribute('aria-pressed', String(!sound.muted()));
-    soundToggle.textContent = sound.muted() ? '音效已关闭' : audioFailed?'点击恢复声音':'音效开启';
+    syncSoundControl();
     const notice = localError || state.error;
     error.hidden = !notice || !!state.table;
     error.textContent = notice;
     const table = state.table;
+    dialog.toggleAttribute('data-catalog',!table);
+    hudTitle.hidden=!!table&&state.rpTurn;
+    if(table&&state.rpTurn)footerButton.setAttribute('aria-label','轮到你行动，返回剧情');
+    else footerButton.removeAttribute('aria-label');
+    footerLabel.textContent=state.rpTurn?'返回剧情':table?'收起游戏室':'收起';
+    if(!table&&state.isHost){
+      if(!openButton.isConnected)footerButton.after(openButton);
+      const capacity=tableCapacity(picked,state.onlineCount), remaining=capacity-state.onlineCount;
+      openLabel.textContent='开桌 · '+catalogTitles[picked].name;
+      openInfo.textContent=aiFill?'AI 补位':remaining>0?`还差 ${remaining} 人`:remaining<0?`${-remaining} 人可观战`:`${capacity} 人桌`;
+      openButton.disabled=!state.connected||state.busy||(!aiFill&&draft.enabled&&!stakePreview(picked,draft,state.currency).valid);
+    }else openButton.remove();
     if(table){
+      const name=catalogTitles[table.game].name;
+      const detail=table.round>0?'第'+table.round+'局':'待开局';
+      const kind=' · '+tableKind(table);
+      if(hudKind.textContent!==kind)hudKind.textContent=kind;
+      const title=name+' '+detail+kind;
+      if(hudTitle.title!==title){hudTitle.title=title;hudTitle.setAttribute('aria-label',title);}
+      if(hudName.textContent!==name)hudName.textContent=name;
+      if(hudRound.textContent!==detail)hudRound.textContent=detail;
       dialog.dataset.game=table.game;
       dialog.dataset.tablePhase=table.phase;
       dialog.dataset.tableSeats=String(table.seats.length);
@@ -641,8 +750,11 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       delete dialog.dataset.tablePhase;
       delete dialog.dataset.tableSeats;
     }
-    subtitle.textContent = table ? catalogTitles[table.game].name+' · '+(table.arena?'擂台':'好友桌') : '选一张桌，等故事继续';
-    const key = JSON.stringify([table, state.connected, state.isHost, state.busy, state.currency, state.onlineCount, draft, exchange, aiFill, tableRulesOpen, notice, selected, picked,[...chosenCards],wildRanks]);
+    subtitle.textContent = table ? catalogTitles[table.game].name+' · '+tableKind(table) : '选一张桌，等故事继续';
+    dialog.toggleAttribute('data-table-arena',!!table?.arena);
+    const key = JSON.stringify([table, state.connected, state.isHost, state.busy, state.currency, state.onlineCount, draft.enabled, draft.choice, exchange, aiFill, tableRulesOpen, notice, selected, picked,[...chosenCards],wildRanks]);
+    if (rendered !== key) updateTableHud(table);
+    if (actionChanged && state.rpTurn && !entering) playFooterFlash();
     if (rendered === key) return;
     rendered = key;
     const active = body.contains(doc.activeElement) ? doc.activeElement as HTMLElement : null;
@@ -651,9 +763,9 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     if(table&&mahjongGame(table.game)){
       if(!mahjongDesk||deskId!==table.id){
         clearDesk();
-        body.innerHTML='<div class="mm-desk-stage"></div>';
+        body.innerHTML='<div class="mm-desk-stage" data-room-hud></div>';
         mahjongDesk=mountMahjong(body.firstElementChild as HTMLElement,{
-          sound:!sound.muted(),audioContext:sound.unlock,onAudioStatus:audioStatus,
+          externalRules:true,sound:!sound.muted(),audioContext:sound.unlock,onAudioStatus:audioStatus,
           onAction:action=>callbacks.send('play',action),
           onRoundAction:(action,control)=>tableAction(action,control),
         });
@@ -670,13 +782,6 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
         canReplay:!!table.canReplay&&connected&&!busy,replayReady:waitingForReplay(table),
         settlementNote:stakeResult(table.stake),message:notice,waitingFor,exchange:table.settings?.exchange});
       const stage=body.firstElementChild!;
-      const menuMarkup=tableMenu(table,true);
-      if(menuMarkup!==deskMenuMarkup){
-        stage.querySelector('[data-table-menu]')?.remove();
-        stage.insertAdjacentHTML('beforeend',menuMarkup);
-        deskMenuMarkup=menuMarkup;
-      }
-      syncTableMenu();
       const ready=table.phase==='seating'?readyPanel(table,true):'';
       if(ready!==readyMarkup){
         stage.querySelector('[slot="table-ready"]')?.remove();
@@ -688,9 +793,9 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     if(table&&cardTables.has(table.game)&&!(table.game==='sevens'&&table.match&&!('coveredCounts' in table.match))){
       if(!desk||deskId!==table.id){
         clearDesk();
-        body.innerHTML='<div class="mm-desk-stage"></div><div class="mm-desk-ready"></div>';
+        body.innerHTML='<div class="mm-desk-stage" data-room-hud></div><div class="mm-desk-ready"></div>';
         desk=mountCardTable(body.firstElementChild as HTMLElement,{
-          sound:!sound.muted(), audioContext:sound.unlock, onAudioStatus:audioStatus,
+          externalRules:true,sound:!sound.muted(), audioContext:sound.unlock, onAudioStatus:audioStatus,
           onAction:action=>callbacks.send('play',action),
           onRoundAction:nextRound,
         });
@@ -699,14 +804,6 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       const players=table.phase==='seating'?table.seats.map(p=>p?.name??null):table.participants.map(p=>p.name);
       desk.update({game:table.game as GameId,id:table.id,round:table.round,mySeat:table.mySeat,phase:table.phase,players,
         match:table.match as CardTableSnapshot['match'],result:table.result,canAct:canPlay(table),turnDeadline:table.turnDeadline,replayReady:waitingForReplay(table),canReplay:table.canReplay&&!state.busy&&state.connected,settlementNote:stakeResult(table.stake),message:notice});
-      const menuMarkup=tableMenu(table,true);
-      if(menuMarkup!==deskMenuMarkup){
-        const stage=body.firstElementChild!;
-        stage.querySelector('[data-table-menu]')?.remove();
-        stage.insertAdjacentHTML('beforeend',menuMarkup);
-        deskMenuMarkup=menuMarkup;
-      }
-      syncTableMenu();
       const tools=body.lastElementChild!;
       const markup=table.phase==='seating'?readyPanel(table):'';
       if(tools.innerHTML!==markup)tools.innerHTML=markup;
@@ -733,7 +830,9 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
 
   function finishClose(toStory:boolean) {
     clearFooterFlash();
+    soundNotice.clear();
     motion.reset();boardTravel.clear();clearDesk();rulesExit?.reset();rulesExit=undefined;
+    hudRules.setAttribute('aria-expanded','false');
     tableMenuOpen=false;tableRulesOpen=false;rendered='';syncTableMenu();
     host.clearInterval(tick);
     tick = undefined;
@@ -746,17 +845,19 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   }
 
   function hide(toStory = false) {
+    soundNotice.clear();
     if (dialog.open) motion.exit(()=>finishClose(toStory));
   }
 
   function toggleBoardRules(){
     if(rulesExit)return;
-    const panel=body.querySelector<HTMLElement>('.mm-board-rules');
+    const panel=body.querySelector<HTMLElement>('.mm-table-rules');
     const close=()=>{
       rulesExit=undefined;
       tableRulesOpen=false;
+      hudRules.setAttribute('aria-expanded','false');
       paint();
-      body.querySelector<HTMLElement>('.mm-board-title [data-game-act=table-rules]')?.focus({preventScroll:true});
+      hudRules.focus({preventScroll:true});
     };
     if(tableRulesOpen&&panel){
       rulesExit=createDialogMotion(panel);
@@ -764,6 +865,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       return;
     }
     tableRulesOpen=true;
+    hudRules.setAttribute('aria-expanded','true');
     tableMenuOpen=false;
     paint();
     body.querySelector<HTMLElement>('[data-rules-close]')?.focus({preventScroll:true});
@@ -796,12 +898,20 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
   async function dispatch(control:HTMLElement) {
     if (!state) return;
     const act = control.dataset.gameAct;
-    if (act === 'table-rules') {toggleBoardRules();return;}
+    if (act === 'table-rules') {
+      const tableView=desk??mahjongDesk;
+      if(tableView)tableView.openRules(control);
+      else toggleBoardRules();
+      return;
+    }
     if (act === 'table-menu') {tableMenuOpen=!tableMenuOpen;syncTableMenu(true);return;}
     if (act === 'hide' || act === 'story') { hide(act === 'story'); return; }
     if (act === 'ai-fill') {aiFill=!aiFill;paint();return;}
     if (act === 'sound') {
-      if(!audioFailed)sound.toggle();
+      if(!audioFailed){
+        sound.toggle();
+        if(state.table)soundNotice.show(sound.muted());
+      }
       audioFailed=false;
       const tableAudio=desk??mahjongDesk;
       tableAudio?.setSound(!sound.muted());
@@ -902,6 +1012,12 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     event.stopImmediatePropagation();
   };
   dialog.addEventListener('keydown',event=>{
+    if(event.key==='Tab'&&tableRulesOpen){
+      event.preventDefault();
+      const close=body.querySelector<HTMLElement>('[data-rules-close]');
+      (doc.activeElement===close?body.querySelector<HTMLElement>('.mm-table-rules-copy'):close)?.focus();
+      return;
+    }
     if(event.key!=='Escape'||!tableRulesOpen&&!tableMenuOpen)return;
     event.preventDefault();event.stopPropagation();
     if(tableRulesOpen)toggleBoardRules();
@@ -917,7 +1033,12 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     if(stakeField) {
       draft[stakeField]=field.value;
       const preview=body.querySelector<HTMLElement>('[data-stake-limit]');
-      if(preview) preview.textContent=limitLabel(picked,draft,state?.currency??null);
+      if(preview&&state){
+        const result=stakePreview(picked,draft,state.currency);
+        preview.textContent=result.text;
+        preview.dataset.valid=String(result.valid);
+        openButton.disabled=state.busy||!state.connected||!result.valid;
+      }
     }
   });
   body.addEventListener('keydown',event=>{
@@ -950,6 +1071,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
     },
     update(next:Snapshot) {
       const before = state?.table, after = next.table;
+      if(before?.id!==after?.id)soundNotice.clear();
       if (before?.id !== after?.id || before?.round !== after?.round || before?.match?.ply !== after?.match?.ply || after?.phase !== 'playing') {
         selected = -1;
         chosenCards.clear();
@@ -957,6 +1079,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       }
       if(before?.id!==after?.id||before?.phase!==after?.phase||before?.round!==after?.round){
         rulesExit?.reset();rulesExit=undefined;
+        if(tableRulesOpen)hudRules.setAttribute('aria-expanded','false');
         tableMenuOpen=false;tableRulesOpen=false;
       }
       if (before?.id !== after?.id || before?.round !== after?.round) focusCell = after?.mySeat===1 ? 4 : 85;
@@ -995,7 +1118,7 @@ export function createGameRoom(host:Window, callbacks:Callbacks) {
       if (dialog.open) finishClose(false);
       doc.removeEventListener('keydown',keepOuterArrow,true);
       doc.removeEventListener('keyup',keepOuterArrow,true);
-      clearDesk();boardTravel.destroy();sound.dispose();
+      hudSize.disconnect();clearDesk();boardTravel.destroy();sound.dispose();
       dialog.remove();
     },
   };

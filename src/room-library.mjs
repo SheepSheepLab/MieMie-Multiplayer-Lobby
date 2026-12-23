@@ -1,40 +1,46 @@
 import {fingerprint,nonce,parseShort,sign,verify} from './short-auth.mjs';
 import {openPeer,parseInvite} from './transport.mjs';
 
-const catalogKey='mm-lobby-room-library-v1';
-const hostKey='mm-lobby-host-v1';
+const guestCatalogKey='mm-lobby-guest-library-v2';
 
-export function roomLibrary(storage){
-  const read=key=>JSON.parse(storage.getItem(key)??'null');
-  function list(){return read(catalogKey)??[];}
+export function roomLibrary(storage,store){
+  let hosts={current:null,rooms:[]};
+  let written=0;
+  const guests=()=>JSON.parse(storage.getItem(guestCatalogKey)??'[]');
+  function list(){
+    const hosted=new Set(hosts.rooms.map(row=>row.id));
+    return [...hosts.rooms,...guests().filter(row=>!hosted.has(row.id))];
+  }
   function remember(row){
-    const rooms=list(),index=rooms.findIndex(item=>item.id===row.id);
+    const rooms=guests(),index=rooms.findIndex(item=>item.id===row.id);
     if(index<0)rooms.unshift(row);
     else{
       if(JSON.stringify(rooms[index])===JSON.stringify(row))return;
       rooms[index]=row;
     }
-    storage.setItem(catalogKey,JSON.stringify(rooms));
+    storage.setItem(guestCatalogKey,JSON.stringify(rooms));
   }
-  function host(id){
-    const current=read(hostKey);
-    return !id||current?.state.id===id?current:read(hostKey+':'+id);
-  }
-  return {list,remember,host,
-    saveHost(saved){
-      const id=saved.state.id,prior=read(hostKey);
-      if(prior&&prior.state.id!==id){
-        storage.setItem(hostKey+':'+prior.state.id,JSON.stringify(prior));
-        remember({id:prior.state.id,title:prior.state.title,role:'host',ended:prior.state.phase==='ended'});
-      }
-      storage.setItem(hostKey,JSON.stringify(saved));
-      storage.removeItem?.(hostKey+':'+id);
-      remember({id,title:saved.state.title,role:'host',ended:saved.state.phase==='ended'});
+  return {list,remember,
+    get durable(){return typeof store?.writeHost==='function';},
+    async load(){
+      if(!store?.readHostIndex)return;
+      const version=written,index=await store.readHostIndex();
+      if(version===written)hosts=index;
     },
-    remove(id){
-      if(read(hostKey)?.state.id===id)storage.removeItem(hostKey);
-      storage.removeItem?.(hostKey+':'+id);
-      storage.setItem(catalogKey,JSON.stringify(list().filter(item=>item.id!==id)));
+    currentHost(){return hosts.rooms.find(row=>row.id===hosts.current&&!row.ended)??null;},
+    async host(id){
+      if(!store?.readHost)return null;
+      if(!id)id=(await store.readHostIndex()).current;
+      return id?(await store.readHost(id))??null:null;
+    },
+    async saveHost(saved,expected,signal,inventory,attachment){
+      hosts=await store.writeHost(saved.state.id,expected,saved,signal,inventory,attachment);
+      written++;
+    },
+    async remove(id,saved){
+      if(saved){hosts=await store.writeHost(id,saved.state.revision,null);written++;}
+      const rows=guests(),next=rows.filter(row=>row.id!==id);
+      if(next.length!==rows.length)storage.setItem(guestCatalogKey,JSON.stringify(next));
     }
   };
 }
@@ -44,16 +50,26 @@ export async function answerPresence(message,roomId,online,key){
   if(message.roomId!==roomId||typeof message.challenge!=='string'||!/^[-\w]{32}$/.test(message.challenge))return null;
   return {online,publicKey:key.publicKey,signature:await sign(key.privateKey,proofText(roomId,message.challenge,online))};
 }
-export async function checkPresence(row){
+export async function checkPresence(row,signal){
   const legacy=row.invite.startsWith('MM1.');
   const info=legacy?parseInvite(row.invite):parseShort(row.invite);
-  const peer=await openPeer(undefined,row.network);
+  // This is only the library's passive status probe. Its budget never applies
+  // to the player's real connection and cannot mark a slow host offline.
+  const probe=new AbortController();
+  const stop=()=>probe.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort',stop,{once:true});
+  const budget=setTimeout(stop,10000);
+  let peer;
   try{
+    peer=await openPeer(undefined,row.network,probe.signal);
     const challenge=nonce();
     return await new Promise(resolve=>{
       const conn=peer.connect(legacy?info.peerId:'miemie-lobby-v3-'+info.code,{reliable:true,serialization:'binary'});
-      const finish=value=>{clearTimeout(timer);resolve(value);};
-      const timer=setTimeout(()=>finish('unknown'),10000);
+      const finish=value=>{probe.signal.removeEventListener('abort',unknown);resolve(value);};
+      const unknown=()=>finish('unknown');
+      probe.signal.addEventListener('abort',unknown,{once:true});
+      if(probe.signal.aborted)return unknown();
       peer.on('error',e=>finish(e.type==='peer-unavailable'?'offline':'unknown'));
       conn.on('open',()=>conn.send({type:'room-presence',roomId:row.id,challenge}));
       conn.on('data',async data=>{
@@ -66,5 +82,5 @@ export async function checkPresence(row){
       conn.on('close',()=>finish('unknown'));
       conn.on('error',()=>finish('unknown'));
     });
-  }finally{peer.destroy();}
+  }finally{clearTimeout(budget);signal?.removeEventListener('abort',stop);peer?.destroy();}
 }

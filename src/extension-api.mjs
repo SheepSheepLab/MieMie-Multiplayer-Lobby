@@ -1,4 +1,4 @@
-const idPattern = /^[a-z][a-z0-9._-]{0,63}$/;
+const idPattern = /^[a-z][a-z0-9._-]*$/;
 const capabilities = new Set(['status','image','audio']);
 const states = new Set(['working','complete','failed']);
 
@@ -11,8 +11,8 @@ export function createLobbyExtensionApi(controller) {
 
   function manifestOf(input) {
     const {id,name,version,capabilities: requested = []} = input ?? {};
-    if (!idPattern.test(id ?? '') || id==='tavern-native' || typeof name!=='string' || !name.trim() || name.length>100
-        || typeof version!=='string' || !version.trim() || version.length>40
+    if (typeof id!=='string'||!idPattern.test(id) || id==='tavern-native' || typeof name!=='string' || !name.trim()
+        || typeof version!=='string' || !version.trim()
         || !Array.isArray(requested) || !requested.every(value=>capabilities.has(value))) {
       throw new TypeError('联机扩展注册资料或能力无效');
     }
@@ -35,7 +35,6 @@ export function createLobbyExtensionApi(controller) {
     if (closed) throw Error('联机大厅已停止');
     const manifest = manifestOf(input);
     if (sources.has(manifest.id)) throw Error('该联机扩展 ID 已注册');
-    if (sources.size>=48) throw Error('此页面注册的联机扩展过多');
     const source = {manifest,scopes:new Map(),watchers:new Set()};
     sources.set(manifest.id,source);
     publishState();
@@ -54,7 +53,7 @@ export function createLobbyExtensionApi(controller) {
       }
       const reportStatus = (state,label='') => {
         requireCurrent();
-        if (!states.has(state) || typeof label!=='string' || label.length>120) throw Error('联机扩展状态无效');
+        if (!states.has(state) || typeof label!=='string') throw Error('联机扩展状态无效');
         const entries = roomStatuses();
         const previous = entries.get(manifest.id);
         if (previous?.resultId===target.resultId && previous.variant===target.variant && previous.branch===target.branch

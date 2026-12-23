@@ -1,12 +1,46 @@
 import {chromium,webkit} from 'playwright';import {PeerServer} from 'peer';import {createServer} from 'node:http';import {readFile,mkdir,writeFile} from 'node:fs/promises';import {build} from 'esbuild';import assert from 'node:assert/strict';
 await mkdir('test-results/session-ui/raw',{recursive:true});await build({entryPoints:['tests/browser-entry.mjs'],bundle:true,outfile:'test-results/harness.js'});
 let signaling;PeerServer({host:'127.0.0.1',port:18793,path:'/'},s=>signaling=s);
-const server=createServer(async(req,res)=>{res.setHeader('Content-Type',req.url.endsWith('.js')?'application/javascript':'text/html');res.end(req.url==='/lobby.js'?await readFile('dist/lobby.js'):req.url==='/harness.js'?await readFile('test-results/harness.js'):'<!doctype html><meta charset="utf-8"><title>咩咩联机 · 独立测试</title><body style="margin:0;min-height:100vh;background:radial-gradient(ellipse at 35% 10%,#233c48,#0a151f 75%);font:14px system-ui;color:#637e8b"><div style="position:absolute;left:28px;top:25px;letter-spacing:3px">MIEMIE / PLAYTEST</div><div style="position:absolute;left:28px;bottom:35px;font-size:11px">独立测试场景 · 模拟 AI 回复</div><script src="/harness.js"></script></body>');});await new Promise(r=>server.listen(18792,'127.0.0.1',r));
+const server=createServer(async(req,res)=>{
+ // The test host supplies Tavern Helper and no native prompt builder.
+ // Imported Tavern modules must be valid JavaScript, not the page shell.
+ if(req.url==='/script.js'||req.url.startsWith('/scripts/')){
+  res.writeHead(200,{'Content-Type':'text/javascript'});
+  res.end('export {};');
+  return;
+ }
+ res.setHeader('Content-Type',req.url.endsWith('.js')?'application/javascript':'text/html');res.end(req.url==='/lobby.js'?await readFile('dist/lobby.js'):req.url==='/harness.js'?await readFile('test-results/harness.js'):'<!doctype html><meta charset="utf-8"><title>咩咩联机 · 独立测试</title><body style="margin:0;min-height:100vh;background:radial-gradient(ellipse at 35% 10%,#233c48,#0a151f 75%);font:14px system-ui;color:#637e8b"><div style="position:absolute;left:28px;top:25px;letter-spacing:3px">MIEMIE / PLAYTEST</div><div style="position:absolute;left:28px;bottom:35px;font-size:11px">独立测试场景 · 模拟 AI 回复</div><script src="/harness.js"></script></body>');});await new Promise(r=>server.listen(18792,'127.0.0.1',r));
 const engine=process.env.MIEMIE_UI_BROWSER==='webkit'?webkit:chromium;
 const browser=await engine.launch();const errors=[],events=[];const start=Date.now();const stamp=text=>events.push({at:(Date.now()-start)/1000,text});const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const config={host:'127.0.0.1',port:18793,path:'/',secure:false,config:{iceServers:[]}};
+// Keep every participant (including the mobile control) on this test server.
+async function localContext(options){
+ const ctx=await browser.newContext(options);
+ await ctx.route(/^https?:/,route=>{
+   const url=new URL(route.request().url());
+   if(url.hostname==='127.0.0.1'&&[18792,config.port].includes(Number(url.port)))return route.continue();
+   errors.push('Unexpected HTTP target in isolated session');
+   return route.abort();
+ });
+ await ctx.addInitScript(({host,port})=>{
+   window.WebSocket=new Proxy(window.WebSocket,{construct(target,args,newTarget){
+     const u=new URL(args[0],location.href);
+     if(u.hostname!==host||Number(u.port)!==port)throw new DOMException('Blocked nonfixture socket','SecurityError');
+     return Reflect.construct(target,args,newTarget);
+   }});
+ },{host:config.host,port:config.port});
+ return ctx;
+}
+let turn;
+if(process.env.MIEMIE_TEST_TURN_MODULE){
+ const {default:Turn}=await import(process.env.MIEMIE_TEST_TURN_MODULE);
+ const username='fixture',credential=crypto.randomUUID();
+ turn=new Turn({listeningPort:18794,listeningIps:['127.0.0.1'],relayIps:['127.0.0.1'],authMech:'long-term',credentials:{[username]:credential},debugLevel:'NONE'});
+ turn.start();
+ config.config={iceTransportPolicy:'relay',iceServers:[{urls:'turn:127.0.0.1:18794?transport=udp',username,credential}]};
+}
 const testMoney=process.env.MIEMIE_TEST_RP_MONEY==='1';
-async function setup(name,description){const ctx=await browser.newContext({viewport:{width:650,height:930},recordVideo:{dir:'test-results/session-ui/raw',size:{width:650,height:930}}});const p=await ctx.newPage();p.on('pageerror',e=>errors.push(e.message));p.on('dialog',d=>d.accept());await p.goto('http://127.0.0.1:18792');await p.evaluate(({name,description})=>{const listeners=new Map(),hooks=[];const c={name1:name,characterId:0,mainApi:'openai',getCurrentChatId:()=> 'video-fixture',chat:[],powerUserSettings:{experimental_macro_engine:true,persona_description:description,personas:{'fixture.png':name},persona_descriptions:{'fixture.png':{description}}},eventTypes:{CHAT_COMPLETION_SETTINGS_READY:'final'},eventSource:{on:(k,f)=>listeners.set(k,f),removeListener:k=>listeners.delete(k)},macros:{engine:{addPreProcessor:f=>hooks.push(f),removePreProcessor:f=>hooks.splice(hooks.indexOf(f),1)}}};window.SillyTavern={getContext:()=>c};window.TavernHelper={stopGenerationById:()=>true,async generate(){await new Promise(r=>setTimeout(r,1200));return '雨声敲打旧车站的玻璃。星野在时刻表背面找到一行被涂掉的车次；凛察觉到入口残留的魔力。白夜为旅客包扎，鸦发现通往地下的门锁刚刚被动过。\n\n末班车抵达前，你们还有一次调查的机会。\n'+['星野','凛','白夜','鸦'].map((n,i)=>`<user${i}><status>姓名：${n}\n位置：旧车站\n物品：${['银色怀表、车次线索','结界符','急救箱','密码纸条'][i]}\n状态：${['专注','警觉','正在救治','观察'][i]}</status></user${i}>`).join('\n');}};},{name,description});await p.evaluate(()=>{
+async function setup(name,description){const ctx=await localContext({viewport:{width:650,height:930},recordVideo:{dir:'test-results/session-ui/raw',size:{width:650,height:930}}});const p=await ctx.newPage();p.on('pageerror',e=>errors.push(e.message));p.on('dialog',d=>d.accept());await p.goto('http://127.0.0.1:18792');await p.evaluate(({name,description})=>{const listeners=new Map(),hooks=[];const c={name1:name,characterId:0,mainApi:'openai',getCurrentChatId:()=> 'video-fixture',chat:[],powerUserSettings:{experimental_macro_engine:true,persona_description:description,personas:{'fixture.png':name},persona_descriptions:{'fixture.png':{description}}},eventTypes:{CHAT_COMPLETION_SETTINGS_READY:'final'},eventSource:{on:(k,f)=>listeners.set(k,f),removeListener:k=>listeners.delete(k)},macros:{engine:{addPreProcessor:f=>hooks.push(f),removePreProcessor:f=>hooks.splice(hooks.indexOf(f),1)}}};window.SillyTavern={getContext:()=>c};window.TavernHelper={stopGenerationById:()=>true,async generate(){await new Promise(r=>setTimeout(r,1200));return '雨声敲打旧车站的玻璃。星野在时刻表背面找到一行被涂掉的车次；凛察觉到入口残留的魔力。白夜为旅客包扎，鸦发现通往地下的门锁刚刚被动过。\n\n末班车抵达前，你们还有一次调查的机会。\n'+['星野','凛','白夜','鸦'].map((n,i)=>`<user${i}><status>姓名：${n}\n位置：旧车站\n物品：${['银色怀表、车次线索','结界符','急救箱','密码纸条'][i]}\n状态：${['专注','警觉','正在救治','观察'][i]}</status></user${i}>`).join('\n');}};},{name,description});await p.evaluate(()=>{
   const frame=document.createElement('div');
   frame.style.cssText='position:fixed;bottom:18px;left:12px;right:12px';
   frame.innerHTML='<div id="send_form"><textarea id="send_textarea"></textarea></div>';
@@ -49,7 +83,7 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
   const avatar=originalFetch(canvas.toDataURL()).then(res=>res.blob());
   window.fetch=async (url,params)=>{
     if(String(url).startsWith('/thumbnail?'))return new Response(await avatar);
-    if(url==='/api/characters/export')return Response.json(cards.get(JSON.parse(params.body).avatar_url));
+    if(new URL(url,location.href).pathname==='/api/characters/export')return Response.json(cards.get(JSON.parse(params.body).avatar_url));
     if(url==='/api/characters/chats'){
       const prefix=JSON.parse(params.body).avatar_url+':';
       return Response.json([...chats.keys()].filter(key=>key.startsWith(prefix)).map(key=>({file_id:key.slice(prefix.length)})));
@@ -66,7 +100,7 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
     if(url==='/api/characters/import'){
       const fileName=params.body.get('preserved_name');
       cards.set(fileName,JSON.parse(await params.body.get('avatar').text()));
-      return Response.json({file_name:fileName});
+      return Response.json({file_name:fileName,character:{...cards.get(fileName),avatar:fileName}});
     }
     if(url==='/api/characters/edit-avatar')return Response.json({ok:true});
     return originalFetch(url,params);
@@ -74,25 +108,45 @@ async function setup(name,description){const ctx=await browser.newContext({viewp
  });await p.addScriptTag({url:'/lobby.js'});await p.locator('[data-lobby-main]').click();await p.locator('.mm-main[data-surface-state="open"]').waitFor();await p.locator('[data-detail="network"] summary').click();await p.locator('[data-field="network"]').fill(JSON.stringify(config));await p.locator('[data-detail="network"] summary').click();await p.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=0);return p;}
 try{
  const h=await setup('星野','调查员，寻找失踪的妹妹。'),g=await setup('凛','魔术师，调查车站异常。');stamp('01 / 大厅只负责集结：创建房间或加入队伍');await h.locator('.mm-main').screenshot({path:'test-results/session-ui/entry.png'});await pause(1000);
- await h.locator('[data-act="entry:create"]').click();await h.locator('[data-field="title"]').fill('雨夜车站 · 四人调查');await h.locator('[data-field="password"]').fill('miemie2026');await h.locator('[data-act="host"]').click();await h.locator('[data-act="open:visibility"]').click();await h.locator('[data-act="mode:hidden"]').click();await h.getByRole('button',{name:'确认',exact:true}).click();await h.locator('.mm-roomhead').waitFor();await h.locator('[data-act="lock:3"]').click();assert.equal(await h.locator('.mm-seat.locked').count(),1);await h.locator('[data-act="lock:3"]').click();const code=await h.locator('.mm-invite').inputValue();assert.match(code,/^\d{6}$/);
+ await h.locator('[data-act="entry:create"]').click();await h.locator('[data-field="title"]').fill('雨夜车站 · 四人调查');await h.locator('[data-field="password"]').fill('miemie2026');await h.locator('[data-act="host"]').click();await h.locator('[data-act="open:visibility"]').click();await h.locator('[data-act="mode:hidden"]').click();await h.getByRole('button',{name:'确认',exact:true}).click();await h.locator('.mm-roomhead').waitFor();await h.locator('[data-act="lock:3"]').click();await h.locator('[data-seat="3"].locked').waitFor();assert.equal(await h.locator('.mm-seat.locked').count(),1);await h.locator('[data-act="lock:3"]').click();await h.locator('[data-seat="3"].locked').waitFor({state:'detached'});const code=await h.locator('.mm-invite').inputValue();assert.match(code,/^\d{6}$/);
  assert.equal(await h.locator('.mm-main [data-field="action"]').count(),0);assert.equal(await h.locator('.mm-main [data-field="chat"]').count(),0);assert.equal(await h.locator('[data-lobby-tool]').count(),1);
- await g.locator('[data-field="invite"]').fill(code);await g.locator('[data-field="password"]').fill('miemie2026');await g.locator('[data-act="join"]').click();await g.locator('.mm-roomhead').waitFor();
- await g.locator('[data-room-character]').selectOption('fixture.png');
- await g.locator('[data-act="map-confirm"]').click();
+ await g.locator('[data-field="invite"]').fill(code);await g.locator('[data-field="password"]').fill('miemie2026');await g.locator('[data-act="join"]').click();
+ await g.locator('.mm-roomhead').waitFor().catch(async error=>{
+  console.error('Guest view:',await g.locator('.mm-main').innerText(),'browser errors:',errors);
+  throw error;
+ });
+ assert.equal(await g.locator('[data-room-character]').count(),0);
+ assert.equal(await g.locator('[data-act="map-confirm"]').count(),0);
  await g.getByRole('button',{name:'房间资源',exact:true}).waitFor();await g.locator('[data-act="ready"]').click();
- const bots=[];for(const [i,name]of ['白夜','鸦'].entries()){const p=await(await browser.newContext()).newPage();await p.goto('http://127.0.0.1:18792');await p.evaluate(async({code,seat,name})=>{newController();await c.join(code,{name,description:'演示队友'},seat,{password:'miemie2026'});},{code,seat:i+2,name});await p.waitForFunction(()=>c.view?.map);
-  await p.evaluate(()=>{
-   let installedHash=null;
-   const acknowledgeMap=()=>{
-    const hash=c.view?.map?.hash;
-    if(!hash||hash===installedHash||!c.connection?.open)return;
-    installedHash=hash;
-    c.connection.send({type:'map-ready',hash});
+ // Exercise the production map transfer, verification and ready queue on
+ // seats 3/4 too. Only the bot's local Tavern storage is simulated.
+ const bots=[];
+ for(const [i,name]of ['白夜','鸦'].entries()){
+  const p=await(await localContext()).newPage();
+  await p.goto('http://127.0.0.1:18792');
+  await p.evaluate(async({code,seat,name,config})=>{
+   newController();c.config=config;
+   const files=new Map(),floors=new Map();
+   let installed;
+   c.adapter.mapStore={get:async k=>files.get(k),put:async(k,v)=>files.set(k,v),remove:async k=>files.delete(k)};
+   c.adapter.verifyRoomMap=async(id,hash)=>installed?.id===id&&installed.hash===hash?installed:null;
+   c.adapter.installRoomMap=async(map,hash,current)=>{
+    if(!current()||map.roomId!==c.view.id||hash!==c.view.map.hash)throw Error('Bot received a stale room map');
+    installed={id:map.roomId,hash,binding:'test-chat'};
+    return installed;
    };
-   c.notify=acknowledgeMap;
-   acknowledgeMap();
-   c.send('ready',{ready:true});
-  });bots.push(p);}
+   c.adapter.roomAssetsEnabled=binding=>binding===installed;
+   c.adapter.matchesChat=binding=>binding?.binding==='test-chat';
+   c.adapter.appendRound=async(binding,row)=>{floors.set(row.id,row);return true;};
+   c.notify=()=>{if(c.mapSync?.state==='confirm')void c.installRoomMap();};
+   await c.join(code,{name,description:'演示队友'},seat,{password:'miemie2026'});
+  },{code,seat:i+2,name,config});
+  await p.waitForFunction(()=>c.view?.map);
+  await p.evaluate(()=>c.send('ready',{ready:true}));
+  await p.waitForFunction(()=>c.mapSync?.sent&&c.mapSync.state==='ready'&&c.mapChat?.hash===c.view.map.hash);
+  await p.waitForFunction(()=>c.view?.players.some(player=>player?.id===c.myId&&player.ready));
+  bots.push(p);
+ }
  await h.locator('[data-act="start"]:enabled').waitFor();await h.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=0);await h.locator('.mm-main').screenshot({path:'test-results/session-ui/room.png'});stamp('02 / 四人席位、密码、锁位与准备均留在大厅');await pause(1800);
  const inline=page=>page.locator('.mm-inline-action');
  const detail=page=>inline(page).locator('.mm-inline-round');
@@ -250,11 +304,21 @@ try{
  await summary(h).click();
  await h.locator('[data-field="action"]').fill('我检查时刻表，寻找妹妹失踪前搭乘的列车。');
  await h.locator('[data-act="action"]').click();
+ await h.waitForFunction(()=>document.querySelector('[data-field="action"]')?.value==='');
  assert.equal(await h.locator('[data-field="action"]').inputValue(),'');
  await g.locator('.mm-inline-action[data-turn]').waitFor();
  await g.locator('.mm-inline-action[data-action-charged]').waitFor();
  stamp('04 / 房主提交后，队友的输入区亮起');
  await summary(g).press('Enter');
+ const guestDraft=g.locator('[data-field="action"]');
+ await guestDraft.fill('留在原位的草稿');
+ await summary(g).click();
+ assert.ok(await guestDraft.isHidden());
+ assert.equal(await summary(g).getByText('展开面板',{exact:true}).isVisible(),true);
+ assert.equal((await inline(g).boundingBox()).height,sealedHeight);
+ await summary(g).press('Enter');
+ assert.equal(await guestDraft.inputValue(),'留在原位的草稿');
+ assert.ok(await summary(g).getByText('收起面板',{exact:true}).isVisible());
  await g.locator('[data-field="action"]').fill('我感知入口的魔力，寻找结界的薄弱位置。');
  await inline(g).screenshot({path:'test-results/session-ui/action.png'});
  // A live chat arrives while the guest edits an action; the exact input node and caret survive.
@@ -304,7 +368,16 @@ try{
  for(const page of [h,g]){
   if(await detail(page).getAttribute('open')===null)await summary(page).click();
  }
- await h.locator('.mm-inline-action [data-detail=history] summary').click();await g.locator('.mm-inline-action [data-detail=history] summary').click();await h.locator('.mm-inline-action .mm-story').waitFor();await g.locator('.mm-inline-action .mm-story').waitFor();assert.ok((await h.locator('.mm-story pre').first().innerText()).includes('星野'));assert.ok(!(await h.locator('.mm-story pre').first().innerText()).includes('结界符'));assert.ok((await g.locator('.mm-story pre').first().innerText()).includes('结界符'));stamp('06 / 同一篇剧情、各自的状态栏；下一轮行动就在窗口底部');await h.locator('.mm-inline-action').screenshot({path:'test-results/session-ui/story.png'});await pause(2400);
+ for(const [page,mine,other] of [[h,'星野','结界符'],[g,'结界符','星野']]){
+  const entry=inline(page);
+  assert.equal(await entry.locator('[data-detail=history], [data-action-history], .mm-story').count(),0);
+  await page.waitForFunction(()=>SillyTavern.getContext().chat.some(m=>m.extra?.miemie_lobby_result));
+  const status=await page.evaluate(()=>SillyTavern.getContext().chat.find(m=>m.extra?.miemie_lobby_result).mes.match(/<status>[\s\S]*?<\/status>/)?.[0]);
+  assert.ok(status?.includes(mine),status);
+  assert.ok(!status.includes(other),status);
+  await entry.locator('.mm-action-section-title h3 + [data-act^="reroll:"]').waitFor();
+ }
+ stamp('06 / 同一篇剧情、各自的状态栏；下一轮行动就在窗口底部');await h.locator('.mm-inline-action').screenshot({path:'test-results/session-ui/story.png'});await pause(2400);
  if(testMoney) {
   const show=page=>inline(page).locator('[data-act="open:games"]').press('Enter');
   for(const page of [h,g]) await show(page);
@@ -323,10 +396,18 @@ try{
   await chessAction(h,'stake:500').click();
   await chess(h).getByText('币种与换算',{exact:true}).click();
   await chess(h).locator('#mm-stake-base').fill('铜币');
-  await chess(h).locator('#mm-stake-rates').fill('1 金币 = 10 银币\n1 银币 = 100 铜币');
+  const alias=process.env.MIEMIE_TEST_RP_ALIAS==='1';
+  await chess(h).locator('#mm-stake-rates').fill('1 金币 = 10 银币\n1 银币 = 100 铜币'+(alias?'\n1 个人积分 = 1 铜币':''));
   await chess(h).screenshot({path:'test-results/session-ui/rp-wager-setup.png'});
   await chessAction(h,'open').click();
   for(const page of [h,g]) await chessAction(page,'table-menu').click();
+  if(alias){
+    for(const page of [h,g]){
+      const exchange=chess(page).locator('.mm-gm-wager').getByText(/1 个人积分 = 1 铜币/);
+      await exchange.waitFor({state:'visible'});
+    }
+    console.log('房主和来宾均能看到 1 个人积分 = 1 铜币');
+  }
   await chess(h).getByText('2金币',{exact:true}).waitFor();
   await chess(g).getByText('1金币 6银币',{exact:true}).waitFor();
   assert.equal(await chess(h).getByText('1金币 6银币',{exact:true}).count(),0);
@@ -383,16 +464,21 @@ try{
   console.log('PASS four-player RP stakes: tiers, exchange rates, private wallet, retained floor and late model reconciliation');
  }
  await g.setViewportSize({width:650,height:930});
- stamp('07 / 聊天球独立显示未读，不用再打开大厅');await pause(1600);await g.locator('[data-lobby-tool="chat"]').click();await g.locator('.mm-chat-window[data-surface-state="open"]').waitFor();assert.equal(await g.locator('[data-lobby-tool="chat"] .mm-orb-badge').isHidden(),true);await g.locator('[data-field="chat"]').fill('收到线索了，我们下一轮一起调查地下通道。');await g.locator('[data-act="chat"]').click();assert.equal(await g.locator('[data-field="chat"]').inputValue(),'');await h.locator('[data-lobby-tool="chat"] .mm-orb-badge').filter({hasText:'2'}).waitFor();await h.locator('[data-lobby-tool="chat"]').click();await h.locator('.mm-chat-window[data-surface-state="open"]').waitFor();await h.locator('.mm-chat-window').screenshot({path:'test-results/session-ui/chat.png'});stamp('08 / 聊天不算 RP 行动；关闭窗口保留会话与草稿');await pause(2000);
+ stamp('07 / 聊天球独立显示未读，不用再打开大厅');await pause(1600);await g.locator('[data-lobby-tool="chat"]').click();await g.locator('.mm-chat-window[data-surface-state="open"]').waitFor();assert.equal(await g.locator('[data-lobby-tool="chat"] .mm-orb-badge').isHidden(),true);await g.locator('[data-chat-expand]').click();await g.locator('[data-field="chat"]').fill('收到线索了，我们下一轮一起调查地下通道。');await g.locator('[data-act="chat"]').click();await g.waitForFunction(()=>document.querySelector('[data-field="chat"]')?.value==='');assert.equal(await g.locator('[data-field="chat"]').inputValue(),'');await h.locator('[data-lobby-tool="chat"] .mm-orb-badge').filter({hasText:'2'}).waitFor();await h.locator('[data-lobby-tool="chat"]').click();await h.locator('.mm-chat-window[data-surface-state="open"]').waitFor();await h.locator('.mm-chat-window').screenshot({path:'test-results/session-ui/chat.png'});stamp('08 / 聊天不算 RP 行动；关闭窗口保留会话与草稿');await pause(2000);
  const chat=g.locator('.mm-chat-window'),orb=g.locator('[data-lobby-tool=chat]'),chatInput=chat.locator('[data-field="chat"]');
  const send=chat.getByRole('button',{name:'发送',exact:true});
  const online=chat.locator('header .mm-tool-live');
  const same=(first,second)=>assert.ok(Math.abs(first-second)<1.5,`${first} differs from ${second}`);
- const assertComposer=async(height=48)=>{
+ const assertComposer=async(height=34)=>{
+  if(await chat.locator('[data-chat-expand]').isVisible())await chat.locator('[data-chat-expand]').click();
   await chatInput.waitFor();
   await send.waitFor();
-  const field=await chatInput.boundingBox(),button=await send.boundingBox();
-  same(field.y+field.height/2,button.y+button.height/2);
+  // Both controls translate together during expansion. Compare their edges in the same frame.
+  const [field,button]=await chat.evaluate(node=>['[data-field="chat"]','.mm-chat-send'].map(selector=>{
+   const {x,y,width,height}=node.querySelector(selector).getBoundingClientRect();
+   return {x,y,width,height};
+  }));
+  same(field.y+field.height,button.y+button.height);
   assert.ok(button.x>=field.x+field.width);
   assert.equal(await send.locator('svg').count(),1);
   assert.equal(await send.innerText(),'');
@@ -402,32 +488,44 @@ try{
  assert.equal(await chat.locator('.mm-channel-meta').count(),0);
  for(const page of [h,g]){
   const team=page.locator('.mm-chat-window');
-  assert.deepEqual(await team.locator('footer button').allTextContents(),['返回']);
-  await team.locator('[data-act="chat"]').click();
-  await team.getByText('聊天消息为空或过长',{exact:true}).waitFor();
-  assert.equal(await inline(page).getByText('聊天消息为空或过长',{exact:true}).count(),0);
-  assert.equal(await page.locator('.mm-main').getByText('聊天消息为空或过长',{exact:true}).count(),0);
+  assert.deepEqual(await team.locator('.c4-idle-pill button').allTextContents(),['返回','发消息…']);
+  if(await team.locator('[data-chat-expand]').isVisible())await team.locator('[data-chat-expand]').click();
+  assert.equal(await team.locator('[data-act="chat"]').isDisabled(),true);
  }
  const oversized='长'.repeat(3001);
  await chatInput.fill(oversized);
  await send.click();
- assert.equal(await chatInput.inputValue(),oversized);
- await h.locator('[data-act="action"]').click();
- await inline(h).getByText('行动为空或过长',{exact:true}).waitFor();
+ await h.locator('.mm-chat-window').getByText(oversized,{exact:true}).waitFor();
+ assert.equal(await chatInput.inputValue(),'');
+ const submitAction=inline(h).locator('[data-act="action"]');
+ const draftAction=inline(h).locator('[data-field="action"]');
+ assert.equal(await draftAction.inputValue(),'');
+ for(const value of ['',' \n\t　','走','']){
+  await draftAction.fill(value);
+  assert.equal(await submitAction.isEnabled(),!!value.trim());
+ }
+ await submitAction.evaluate(button=>button.click());
+ assert.equal(await inline(h).getByText('行动为空或无效',{exact:true}).count(),0);
+ // Fault injection: even an incorrectly enabled control must leave validation
+ // and its feedback with the action panel, not the team conversation.
+ await submitAction.evaluate(button=>{button.disabled=false;button.click();});
+ await inline(h).getByText('行动为空或无效',{exact:true}).waitFor();
+ assert.equal(await submitAction.isDisabled(),true);
  const hostChat=h.locator('.mm-chat-window');
- assert.equal(await hostChat.getByText('行动为空或过长',{exact:true}).count(),0);
+ assert.equal(await hostChat.getByText('行动为空或无效',{exact:true}).count(),0);
  // The rejection below is returned by the room host over the real data channel.
  await h.evaluate(()=>{
-  const write=Storage.prototype.setItem;
-  Storage.prototype.setItem=function(key,value){
-   if(key==='mm-lobby-host-v1'&&value.includes('测试消息拒绝写盘'))throw Error('测试聊天室保存失败');
-   return write.call(this,key,value);
+  const write=IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put=function(value,...args){
+   if(this.name==='maps'&&JSON.stringify(value?.state?.chat??[]).includes('测试消息拒绝写盘'))throw Error('测试聊天室保存失败');
+   return write.call(this,value,...args);
   };
-  window.restoreFixtureStorage=()=>{Storage.prototype.setItem=write;};
+  window.restoreFixtureStorage=()=>{IDBObjectStore.prototype.put=write;};
  });
  await chatInput.fill('测试消息拒绝写盘');
  await send.click();
  await chat.getByText('测试聊天室保存失败',{exact:true}).waitFor();
+ assert.equal(await chatInput.inputValue(),'测试消息拒绝写盘');
  assert.equal(await inline(g).getByText('测试聊天室保存失败',{exact:true}).count(),0);
  assert.equal(await hostChat.getByText('测试消息拒绝写盘',{exact:true}).count(),0);
  await h.evaluate(()=>window.restoreFixtureStorage());
@@ -435,10 +533,38 @@ try{
  await send.click();
  await chat.getByText('聊天重试成功。',{exact:true}).waitFor();
  await hostChat.getByText('聊天重试成功。',{exact:true}).waitFor();
- assert.equal(await chat.locator('.mm-notice').count(),0);
- assert.equal(await inline(h).getByText('行动为空或过长',{exact:true}).count(),1);
+ assert.equal(await chat.locator('.mm-notice').isHidden(),true);
+ assert.equal(await inline(h).getByText('行动为空或无效',{exact:true}).count(),1);
+ // Only hold delivery of the first real IndexedDB commit. A new draft can
+ // be sent before its predecessor is acknowledged, but duplicate taps cannot.
+ await h.evaluate(()=>{
+  const put=IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put=function(value,...args){
+   if(this.name==='maps'&&value?.state?.chat?.some(m=>m.content==='慢回执第一条')){
+    IDBObjectStore.prototype.put=put;
+    const tx=this.transaction,complete=tx.oncomplete;
+    tx.oncomplete=event=>{window.releaseChatReceipt=()=>complete.call(tx,event);};
+   }
+   return put.call(this,value,...args);
+  };
+ });
+ await chatInput.fill('慢回执第一条');
+ await send.click();
+ await h.waitForFunction(()=>typeof window.releaseChatReceipt==='function');
+ await send.click();
+ await chatInput.fill('慢回执第二条');
+ await send.click();
+ await send.click();
+ await chatInput.fill('新编辑的未发草稿');
+ await h.evaluate(()=>window.releaseChatReceipt());
+ for(const page of [chat,hostChat])await page.getByText('慢回执第二条',{exact:true}).waitFor();
+ await bots[0].waitForFunction(()=>c.view.chat.some(m=>m.content==='慢回执第二条'));
+ assert.deepEqual(await bots[0].evaluate(()=>c.view.chat.map(m=>m.content).filter(text=>text.startsWith('慢回执'))),
+  ['慢回执第一条','慢回执第二条']);
+ assert.equal(await chatInput.inputValue(),'新编辑的未发草稿');
+ console.log('PASS L51 separate drafts, duplicate taps and delayed receipt');
  await assertComposer();
- await chatInput.fill('下一轮的聊天草稿');await chat.locator('[data-tool-back]').click();await chat.waitFor({state:'hidden'});
+ await chatInput.fill('下一轮的聊天草稿');await chat.locator('[data-chat-collapse]').click();await chat.locator('[data-tool-back]').click();await chat.waitFor({state:'hidden'});
  await g.evaluate(()=>{
   window.chatFlights=[];
   const animate=Element.prototype.animate;
@@ -513,7 +639,7 @@ try{
   window.messageMotion=[];
   const animate=Element.prototype.animate;
   Element.prototype.animate=function(...args){
-   if(this.matches('.mm-chat-message p'))window.messageMotion.push(this.textContent);
+   if(this.matches('.mm-chat-message'))window.messageMotion.push(this.querySelector('p').textContent);
    return animate.apply(this,args);
   };
   const control=document.createElement('button');
@@ -527,7 +653,7 @@ try{
   await chat.getByText(content,{exact:true}).waitFor();
  }
  assert.deepEqual(await g.evaluate(()=>window.messageMotion),['地图有了。','我们可以去地下通道。']);
- assert.equal(await chat.locator('.mm-chat-message').filter({hasText:'我们可以去地下通道。'}).locator('small').innerText(),'白夜 user2');
+ assert.equal(await chat.locator('.mm-chat-message').filter({hasText:'我们可以去地下通道。'}).locator('small').textContent(),'白夜user2');
  await g.setViewportSize({width:390,height:720});
  await g.waitForFunction(()=>{
   const {left,top,right,bottom}=document.querySelector('.mm-chat-window').getBoundingClientRect();
@@ -543,15 +669,16 @@ try{
  await assertComposer();
  await chatInput.fill('第一行\n第二行');
  const grown=(await chatInput.boundingBox()).height;
- assert.ok(grown>48&&grown<86);
+ assert.ok(grown>34&&grown<84);
  await chatInput.fill('第一行\n第二行\n第三行\n第四行\n第五行');
  assert.equal(await chatInput.evaluate(node=>node.scrollHeight>node.clientHeight),true);
- await assertComposer(86);
+ await assertComposer(84);
  await chat.screenshot({path:'test-results/session-ui/chat-window-expanded-input.png'});
  await chatInput.fill('下一轮的聊天草稿');
  await assertComposer();
  await chat.screenshot({path:'test-results/session-ui/chat-window-mobile.png'});
  for(const [x,y] of [[0,0],[389,719]]){
+  if(await chat.locator('[data-chat-collapse]').isVisible())await chat.locator('[data-chat-collapse]').click();
   await chat.locator('[data-tool-back]').click();await chat.waitFor({state:'hidden'});
   await moveOrb(x,y);
   await openChat();
@@ -564,4 +691,4 @@ try{
  const mobile=await setup('移动测试','测试角色');await mobile.setViewportSize({width:390,height:844});await mobile.emulateMedia({reducedMotion:'reduce'});await mobile.locator('[data-field="invite"]').fill(code);await mobile.locator('[data-field="password"]').fill('miemie2026');await mobile.locator('.mm-main').screenshot({path:'test-results/session-ui/mobile-entry.png'});
  await mobile.locator('[data-act="entry:create"]').click();await mobile.locator('[data-act="host"]').click();await mobile.locator('.mm-roomhead').waitFor();await mobile.locator('.mm-main footer [data-act="close"]').click();await mobile.locator('.mm-inline-action').waitFor();await mobile.screenshot({path:'test-results/session-ui/mobile-tools.png'});const rect=await mobile.locator('.mm-inline-action').boundingBox();assert.ok(rect.x>=0&&rect.x+rect.width<=390&&rect.y>=0&&rect.y+rect.height<=844);assert.equal(await mobile.locator('#send_form').isHidden(),true);
  await mobile.evaluate(()=>window.__miemieMultiplayerLobbyV1.dispose());assert.equal(await mobile.locator('[data-lobby-tool]').count(),0);assert.equal(await mobile.locator('.mm-main').count(),0);assert.equal(await mobile.locator('[data-miemie-window-shield]').count(),0);assert.deepEqual(errors,[]);console.log('PASS four-player UI: linked action composer, chat unread and drafts, privacy/status, typing/caret, narrow viewport and cleanup');
-}finally{await browser.close();server.close();signaling?.close();}process.exit(0);
+}finally{await browser.close();server.close();signaling?.close();turn?.stop();}process.exit(0);

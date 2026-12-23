@@ -329,17 +329,14 @@
 .mm-game-dialog[data-game=sevens] .mm-desk-stage{--sevens-header-clearance:94px}
 .mm-desk-ready{display:contents}
 .mm-table-scene{position:relative}
-.mm-game-dialog .mm-table-ready,.mm-game-dialog .mm-table-outcome{
+.mm-game-dialog .mm-table-outcome{
   position:absolute;z-index:3;left:50%;top:50%;transform:translate(-50%,-50%);
   box-sizing:border-box;width:max-content;max-width:94%;padding:16px 22px;
   display:grid;justify-items:center;gap:8px;text-align:center;color:#f8e9c3;
   border:1px solid #a68b57;border-radius:9px;background:linear-gradient(150deg,#274039fa,#101f24fa);
   box-shadow:0 8px 28px #03111677;
 }
-.mm-game-dialog .mm-table-ready strong{font:600 21px/1.25 "Songti SC",serif}
-.mm-table-ready small{color:#c9d5c2}
-.mm-table-ready>div,.mm-table-outcome>div:last-child{display:flex;justify-content:center;gap:8px}
-.mm-game-dialog .mm-table-ready>button{border:0;background:transparent;min-height:24px;font-size:11px}
+.mm-table-outcome>div:last-child{display:flex;justify-content:center;gap:8px}
 .mm-table-outcome .mm-xq-result{margin:0;width:100%;box-sizing:border-box}
 
 .mm-table-menu{position:relative;display:inline-flex;align-items:center}
@@ -458,16 +455,9 @@
 .mm-game-dialog .mm-board-playfield .mm-card-actions button.primary{
   background:linear-gradient(#f6e4ae,#d5af70);color:#33261d;border-color:#f4d59d;box-shadow:0 2px 0 #704e31;
 }
-.mm-board-rules-layer{position:absolute;inset:0;z-index:8;display:grid;place-items:center;padding:12px}
-.mm-game-dialog .mm-board-rules-scrim{position:absolute;inset:0;border:0;background:#050b10b8}
-.mm-game-dialog .mm-board-rules-scrim:hover:enabled{background:#050b10b8}
-.mm-board-rules{
-  position:relative;display:flex;flex-direction:column;width:min(92%,470px);max-height:90%;
-  background:var(--table-ui-base);border:1px solid var(--table-ui-border);border-radius:9px;box-shadow:0 10px 35px #0008;
-  animation:mm-table-menu-enter 145ms ease-out;
+.mm-game-dialog .mm-board-rules-scrim,.mm-game-dialog .mm-board-rules-scrim:hover:enabled{
+  position:absolute;inset:0;border:0;background:transparent;
 }
-.mm-board-rules header{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--table-ui-border)}
-.mm-board-rules-copy{overflow:auto;padding:3px 14px 11px;color:#f2e9d2;font-size:13px;line-height:1.55;overscroll-behavior:contain}
 @media(max-width:620px){
   .mm-board-playfield>.mm-xq-table{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;grid-template-areas:"north" "board" "south"}
   .mm-board-playfield .mm-xq-table :is(.mm-xq-board,.mm-xq-idle){width:min(100%,calc((100cqh - 150px) * .9),388px)}
@@ -475,7 +465,6 @@
   .mm-board-title{gap:4px}
   .mm-table-menu-panel{max-width:min(180px,48vw)}
 }
-@media (prefers-reduced-motion:reduce){.mm-board-rules{animation:none}}
 
 @media(max-height:570px) and (min-width:650px){
   .mm-board-stage{padding:8px 12px}
@@ -582,4 +571,19 @@
   }
   .mm-game-dialog:is([data-game=xiangqi],[data-game=jieqi]) .mm-board-title{pointer-events:auto}
   .mm-game-dialog:is([data-game=xiangqi],[data-game=jieqi]) .mm-board-state{max-width:32%}
+}
+
+/* Both player rails and the board share the center of the entire portrait table. */
+@media (max-width:600px) and (orientation:portrait){
+  .mm-lobby.mm-game-dialog:is([data-game=xiangqi],[data-game=jieqi])[data-table-phase=playing] .mm-board-stage>.mm-table-scene{
+    position:absolute;inset:var(--mm-desk-content-start) clamp(10px,2.2vw,22px);
+  }
+  .mm-lobby.mm-game-dialog:is([data-game=xiangqi],[data-game=jieqi])[data-table-phase=playing] .mm-board-stage>.mm-board-head{
+    position:absolute;inset:auto 10px 10px;padding:0;
+  }
+  @container (min-height:740px) and (max-aspect-ratio:1/2){
+    .mm-lobby.mm-game-dialog:is([data-game=xiangqi],[data-game=jieqi])[data-table-phase=playing] .mm-board-stage>.mm-board-head{
+      inset:calc(var(--mm-desk-content-start) + 10px) 10px auto;
+    }
+  }
 }

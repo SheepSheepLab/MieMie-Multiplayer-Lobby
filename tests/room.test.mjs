@@ -4,6 +4,40 @@ const p=n=>({name:n,description:n+'的人物设定'});
 function fixture(count=4){const r=Room.create(p('同名'),'host','测试');for(let i=1;i<count;i++){const id=r.join(p('同名'),'token'+i,i);r.ready(id,true);}r.start('chat',[]);return r;}
 const action=(r,i)=>r.action(r.state.players[i].id,{id:'action'+i,round:r.state.round,content:'行动'+i});
 const raw=count=>'共享正文\n'+Array.from({length:count},(_,i)=>`<user${i}><status>私有状态${i}</status></user${i}>`).join('\n');
+test('房主和来宾保留酒馆原生的长身份与描述空白',()=>{
+ const profile={name:'甲'.repeat(81),description:'\n'+'乙'.repeat(16001)+'  '};
+ const room=Room.create(profile,'host','角色身份测试');
+ const guest=room.join({name:'来宾',description:''},'guest');
+ room.changePersona(guest,profile);
+ const players=room.view(guest).players.filter(Boolean);
+ for(const player of players)assert.deepEqual({name:player.name,description:player.description},profile);
+});
+test('纯正文回合不生成空状态或多余换行，断线重连仍是同一楼层',()=>{
+ const room=fixture(2),body='第一行\n第二行\n';
+ action(room,0);action(room,1);
+ const result=room.commit(room.beginGeneration(),body,{requireStatus:false});
+ assert.equal(result.story,body);
+ assert.ok(result.players.every(p=>p.message===body&&!p.status));
+ const id=room.state.players[1].id;
+ room.disconnect(id);
+ room.join(p('同名'),'token1',1);
+ assert.equal(room.view(id).results[0].message,body);
+});
+test('长回合完整保存，每席只收到自己的状态栏，拒绝缺失状态栏的回复',()=>{
+ const room=fixture(2);
+ action(room,0);
+ action(room,1);
+ const attempt=room.beginGeneration(),story='長'.repeat(500001);
+ assert.throws(()=>room.commit(attempt,story+'<user0><status>私有状态0</status></user0>'),/user1/);
+ assert.equal(room.state.results.length,0);
+ const reply=story+'\n'+raw(2);
+ const result=room.commit(attempt,reply);
+ assert.equal(result.raw,reply);
+ assert.equal(result.story,story+'\n共享正文');
+ const guest=room.view(room.state.players[1].id).results[0];
+ assert.equal(guest.message,result.story+'\n\n<status>私有状态1</status>');
+ assert.doesNotMatch(guest.message,/私有状态0/);
+});
 test('2–4人：房主先行动、全员锁定、一次提交、状态隔离',()=>{for(let count=2;count<=4;count++){const r=fixture(count);assert.throws(()=>action(r,1),/房主/);action(r,0);assert.equal(action(r,0).id,'action0');for(let i=1;i<count;i++)action(r,i);assert.equal(r.state.phase,'ready');assert.throws(()=>r.action(r.state.players[1].id,{id:'changed',round:1,content:'篡改'}),/锁定/);const attempt=r.beginGeneration();assert.throws(()=>r.beginGeneration());r.commit(attempt,raw(count));assert.equal(r.state.round,2);for(let i=0;i<count;i++){const view=r.view(r.state.players[i].id);assert.equal(view.results[0].status,`<status>私有状态${i}</status>`);for(let j=0;j<count;j++)if(i!==j)assert.ok(!JSON.stringify(view).includes('私有状态'+j));assert.ok(!JSON.stringify(view).includes('token'));}assert.throws(()=>r.commit(attempt,raw(count)));}});
 test('生成失败保留冻结行动，可取消及重试，拒收过期结果',()=>{const r=fixture(2);action(r,0);action(r,1);const old=r.beginGeneration();assert.throws(()=>r.commit(old,'缺状态'));r.fail(old,'缺状态');assert.equal(r.state.results.length,0);const next=r.beginGeneration();assert.throws(()=>r.commit(old,raw(2)));r.commit(next,raw(2));assert.equal(r.state.results.length,1);});
 test('原玩家重连保留角色；接管需要离线且保留身份、行动',()=>{const r=fixture(2);action(r,0);action(r,1);const id=r.state.players[1].id;r.disconnect(id);assert.equal(r.join(p('新名字'),'token1',3),id);assert.equal(r.player(id).name,'同名');assert.throws(()=>r.takeover(1,'replacement'));r.disconnect(id);assert.equal(r.takeover(1,'replacement'),id);assert.equal(r.state.actions[1].playerId,id);assert.throws(()=>r.join(p('旧人'),'token1',1));});
@@ -96,7 +130,7 @@ test('public scene contains only approved fields and survives rejoin; a pregame 
  const legacy=structuredClone(room.state);
  delete legacy.scene;
  assert.deepEqual(new Room(legacy).view(replacement).scene,{});
- assert.throws(()=>Room.create({name:'Host',description:'host'},'host-token','Test','public',{opening:'a'.repeat(3201)}),/开场白/);
+ assert.throws(()=>Room.create({name:'Host',description:'host'},'host-token','Test','public',{opening:['无效开场白']}),/开场白/);
 });
 
 test('first available seat is assigned at join; moving is atomic and keeps the seat through reconnect',()=>{
@@ -177,4 +211,136 @@ test('重 Roll 或指定楼层分支需在线队友一致同意，撤销保留�
  assert.equal(room.state.binding,'new-chat');
  assert.equal(room.state.branch.resultId,first.id);
  assert.equal(room.state.players[1].id,guest.id);
+});
+test('large room labels and scene fields stay intact through the guest view and restore',()=>{
+  const title='这一次的标题'.repeat(40)+'结尾🌙';
+  const scene={intro:'房间简介\n'.repeat(1000)+'简介末行',rules:'队伍规则\n'.repeat(2000)+'规则末行',opening:'酒馆开场白\n'.repeat(13000)+'开场末行'};
+  const room=Room.create({name:'房主'},'host',title,'public',scene);
+  const guest=room.join({name:'来宾'},'guest');
+  assert.equal(room.view(guest).title,title);
+  assert.deepEqual(room.view(guest).scene,scene);
+  const restored=Room.restore(structuredClone(room.state));
+  assert.deepEqual(restored.view(restored.join({name:'来宾'},'guest')).scene,scene);
+  assert.throws(()=>Room.create({name:'房主'},'host','  '),/房间名称为空或无效/);
+  assert.throws(()=>Room.create({name:'房主'},'host',title,'public',{intro:{body:scene.intro}}),/场景简介为空或无效/);
+});
+
+test('非公开的失败细节不随房间视图发给来宾，保留操作原因与重试',()=>{
+ const marker='QA_PRIVATE_ROUND_TOKEN';
+ const r=fixture(2),guest=r.state.players[1].id;
+ action(r,0);action(r,1);
+ const reason=marker+' '+raw(2)+' '+('长'.repeat(510))+'末尾';
+ function checkFailure(hint){
+  assert.doesNotMatch(JSON.stringify(r.view(guest)),/QA_PRIVATE_ROUND_TOKEN|私有状态0/);
+  assert.match(r.view(guest).error,hint);
+  assert.ok(r.view(r.state.players[0].id).error.includes('末尾'));
+ }
+ r.failBeforeGeneration(reason);
+ checkFailure(/准备/);
+ const failed=r.beginGeneration();
+ r.fail(failed,reason);
+ checkFailure(/生成/);
+ const attempt=r.beginGeneration();
+ r.commit(attempt,raw(2));
+ assert.equal(r.view(guest).error,'');
+ const vote=r.proposeVote(r.state.players[0].id,'branch',r.state.results.at(-1).id);
+ const operation=r.castVote(guest,vote.id,true);
+ r.failOperation(operation,reason);
+ checkFailure(/分支/);
+});
+
+test('联机回合处理失败只留房主本机，保存、回滚、刷新不把异常带给队友',async()=>{
+ const {Controller}=await import('../src/controller.mjs');
+ const r=fixture(2),[host,guest]=r.state.players;
+ action(r,0);action(r,1);
+ const marker='QA_LOCAL_PROCESSOR_ONLY';
+ const c=new Controller({},{generate:async()=>raw(2)});
+ Object.assign(c,{room:r,closed:false,refreshHostChat(){},broadcast(){}});
+ c.processors.register({id:'private.fixture',name:'本机处理器',process:()=>{throw Error(marker);}});
+ await c.generateAttempt(r,r.beginGeneration());
+ assert.equal(r.state.phase,'error');
+ assert.match(r.view(guest.id).error,/回复处理或写入失败/);
+ assert.ok(r.view(host.id).error.includes(marker));
+ assert.ok(!JSON.stringify(r.view(guest.id)).includes(marker));
+ assert.ok(!JSON.stringify(r.state).includes(marker));
+ const pending=r.stage(()=>r.change(s=>{s.title='新标题';}));
+ assert.ok(r.view(host.id).error.includes(marker));
+ r.state=pending.state;
+ assert.ok(r.view(host.id).error.includes(marker));
+ const replacement=r.stage(()=>r.beginGeneration());
+ assert.equal(replacement.state.error,'');
+ assert.ok(r.view(host.id).error.includes(marker));
+ const restored=Room.restore(structuredClone(r.state));
+ assert.ok(!restored.view(host.id).error.includes(marker));
+ assert.match(restored.view(guest.id).error,/回复处理或写入失败/);
+});
+
+test('只有来自真实状态字段的 429 和 524 提示可以直接给队友',async()=>{
+ const {classifyFailure}=await import('../src/generation-errors.mjs');
+ for(const code of [429,524]){
+  const r=fixture(2),[host,guest]=r.state.players;
+  action(r,0);action(r,1);
+  const failure=classifyFailure(Error('QA_PRIVATE'),{返回码:code},'房主生成');
+  r.fail(r.beginGeneration(),failure.message,{notice:failure.notice});
+  assert.match(r.view(guest.id).error,new RegExp('（'+code+'）'));
+  assert.equal(r.view(host.id).error,r.view(guest.id).error);
+  assert.ok(!JSON.stringify(r.state).includes('QA_PRIVATE'));
+ }
+});
+
+test('慢 TT 诊断不挡重试，只更新同一失败的房主提示，不重复写盘或覆盖下一轮',async()=>{
+ const {Controller}=await import('../src/controller.mjs');
+ for(const next of [false,true]){
+  const r=fixture(2),[host,guest]=r.state.players;
+  action(r,0);action(r,1);
+  const result=Promise.withResolvers(),waiting=Promise.withResolvers();
+  const c=new Controller({},{
+   generate:async(_state,diagnostic)=>{diagnostic.marker='case';return '缺少席位';},
+   readDiagnosticLog:()=>{waiting.resolve();return result.promise;},
+  });
+  Object.assign(c,{room:r,closed:false,refreshHostChat(){},broadcast(){this.view=r.view(host.id);}});
+  const task=c.generateAttempt(r,r.beginGeneration());
+  await waiting.promise;
+  await new Promise(resolve=>setTimeout(resolve,40));
+  const ready=r.state.phase;
+  if(next&&ready==='error') r.beginGeneration();
+  const revision=r.state.revision;
+  result.resolve({结束原因:'CONTENT_FILTER'});
+  await task;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(ready,'error');
+  assert.equal(r.state.revision,revision);
+  assert.equal(r.state.phase,next?'generating':'error');
+  assert.equal(c.diagnostics.length,1);
+  assert.equal(c.diagnostics[0].提示类别,'内容过滤');
+  assert.equal(r.view(host.id).error.includes('CONTENT_FILTER'),!next);
+  assert.equal(c.view.error.includes('CONTENT_FILTER'),!next);
+  assert(!JSON.stringify(r.state).includes('CONTENT_FILTER'));
+  assert(!r.view(guest.id).error.includes('CONTENT_FILTER'));
+ }
+});
+
+test('TT 记录晚于旧期限仍补回当次诊断，退出后不带进别的房间',async()=>{
+ const {Controller}=await import('../src/controller.mjs');
+ const setups=await Promise.all([false,true].map(async leave=>{
+  const r=fixture(2);
+  action(r,0);action(r,1);
+  const c=new Controller({},{
+   generate:async(_state,d)=>{d.marker='case';throw Error('主机拒绝');},
+   readDiagnosticLog:async()=>{await new Promise(resolve=>setTimeout(resolve,2700));return {返回码:429};},
+  });
+  Object.assign(c,{room:r,closed:false,refreshHostChat(){},broadcast(){}});
+  await c.generateAttempt(r,r.beginGeneration());
+  assert.equal(r.state.phase,'error');
+  assert.equal(c.diagnostics[0].TT日志,'正在读取');
+  if(leave)c.room=fixture(2);
+  return {c,leave};
+ }));
+ await new Promise(resolve=>setTimeout(resolve,2900));
+ for(const {c,leave} of setups){
+  const report=c.diagnostics[0];
+  assert.equal(report.提示类别,leave?'生成失败':'429');
+  if(!leave)assert.equal(report.TT日志.返回码,429);
+  else assert.equal(c.room.state.error,'');
+ }
 });

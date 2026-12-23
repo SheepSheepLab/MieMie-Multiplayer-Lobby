@@ -1,6 +1,7 @@
 import {closeLobbyModal,showLobbyModal} from './presentation/lobby-modal';
 import {createDialogMotion} from './presentation/dialog-motion';
 import {createRoomOverlay} from './room-overlay';
+import {actionDock} from './action-dock';
 
 type Question = {title: string; description: string; confirm: string; danger?: boolean};
 
@@ -10,13 +11,11 @@ export function createLobbyConfirmation(doc: Document) {
   dialog.setAttribute('aria-labelledby', 'mm-confirm-title');
   dialog.setAttribute('aria-describedby', 'mm-confirm-description');
   dialog.innerHTML = `
-    <div class="mm-confirm-card">
+    <div class="mm-confirm-card mm-lobby-dock-surface">
       <h2 id="mm-confirm-title"></h2>
       <p id="mm-confirm-description"></p>
-      <div class="mm-confirm-buttons">
-        <button type="button" data-confirm-cancel>取消</button>
-        <button type="button" data-confirm-accept class="primary"></button>
-      </div>
+      ${actionDock(`<button type="button" data-confirm-cancel class="mm-lobby-dock-back">取消</button>
+        <button type="button" data-confirm-accept class="primary"></button>`)}
     </div>`;
   doc.body.append(dialog);
   const motion = createDialogMotion(dialog);

@@ -1,7 +1,6 @@
 import {decodeRoomMap,encodeRoomMap,fromBase64,MAP_CHUNK_SIZE,MAP_CHUNK_WINDOW,toBase64,validateMapDescriptor} from './room-map.mjs';
 
 const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true});
-const limit=16*1024*1024;
 const cache=new WeakMap();
 async function digest(bytes){
   const hash=await crypto.subtle.digest('SHA-256',bytes);
@@ -36,9 +35,7 @@ export async function indexRoomAssets(wire){
     return value;
   }
   const template=await walk(map,[]);
-  if(entries.length>8192)return;
   const index=await store({template,entries});
-  if(index.bytes>limit)return;
   wire.descriptor.assetIndex=index;
   cache.set(wire,parts);
 }
@@ -66,16 +63,16 @@ async function readResource(store,sync,descriptor,fetch,current,onChunk){
 export async function assembleRoomAssets(store,sync,fetch,current,report=()=>{}){
   const load=(descriptor,onChunk)=>readResource(store,sync,descriptor,fetch,current,onChunk);
   const {template,entries}=await load(sync.descriptor.assetIndex);
-  if(!Array.isArray(entries)||entries.length>8192)throw Error('房间资源清单无效');
+  if(!Array.isArray(entries))throw Error('房间资源清单无效');
   const total=entries.reduce((sum,entry)=>{
     validateMapDescriptor(entry);
     return sum+entry.bytes;
   },0);
-  if(total>limit)throw Error('房间资源清单超过限制');
+  if(!Number.isSafeInteger(total))throw Error('房间资源字节数无法准确表示');
   let completed=0;
   report(completed,total);
   for(const entry of entries){
-    if(!Array.isArray(entry.path)||!entry.path.length||entry.path.length>32)throw Error('房间资源清单超过限制');
+    if(!Array.isArray(entry.path)||!entry.path.length)throw Error('房间资源清单路径无效');
     let parent=template;
     for(const key of entry.path.slice(0,-1)){
       if(!Object.hasOwn(parent,key)||['__proto__','constructor','prototype'].includes(key))throw Error('房间资源路径无效');

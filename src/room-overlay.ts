@@ -7,7 +7,7 @@ export function createRoomOverlay(parent: HTMLElement, previousPage: HTMLElement
   root.hidden = true;
   root.innerHTML = `<div class="mm-room-scrim" aria-hidden="true"></div>
     <section class="mm-room-sheet ${className}" role="dialog" aria-modal="true" aria-labelledby="${titleId}" tabindex="-1">
-      <div class="mm-room-page-view"></div>
+      <div class="mm-room-page-view mm-lobby-dock-surface"></div>
     </section>`;
   parent.append(root);
   const scrim = root.firstElementChild as HTMLElement;

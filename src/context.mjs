@@ -25,10 +25,8 @@ function escapeXml(value) {
 export function participantContext(players) {
   const ordered = validatePlayers(players);
   return {
-    user: ordered.map(p => `${p.name}（user${p.seat}）`).join('、'),
+    user: ordered.map(p => p.name).join('、'),
     persona: ordered.map(p => `<user${p.seat}>\n姓名：${escapeXml(p.name)}\n${escapeXml(p.description)}\n</user${p.seat}>`).join('\n'),
-    statusInstruction: '共享剧情只输出一次。为每个参与席位分别输出完整状态栏，使用以下包裹格式，每个席位恰好一次：\n' +
-      ordered.map(p => `<user${p.seat}><status>该角色的完整状态栏</status></user${p.seat}>`).join('\n'),
   };
 }
 
@@ -62,19 +60,27 @@ export function generationReply(raw) {
   return raw;
 }
 
-export function splitReply(reply, players) {
+// Only reserve the actual seat/status tags and damaged variants, not other
+// authors' distinct tags such as <status_format> or <user1_profile>.
+const privateTag=/<\s*\/?\s*(?:status|user\d+)\b/i;
+export function splitReply(reply, players, {requireStatus=true}={}) {
   const ordered = validatePlayers(players);
+  // The output contract belongs to this request. Never publish a partial
+  // private block as plain story, even when the template did not request it.
+  if(!requireStatus && reply.trim() && !privateTag.test(reply)){
+    return {story:reply,players:ordered.map(p=>({playerId:p.id,seat:p.seat,status:'',message:reply}))};
+  }
   const expected = new Set(ordered.map(p => p.seat));
   const statuses = new Map();
   const pattern = /<user([0-3])>\s*(<status>[\s\S]*?<\/status>)\s*<\/user\1>/g;
   const story = reply.replace(pattern, (block, number, status) => {
     const seat = Number(number);
     if (!expected.has(seat) || statuses.has(seat)) throw new GenerationError('状态栏席位错误',expected.has(seat)?'回复里重复出现 user'+seat+' 的状态栏。':'回复里出现了本轮未参与的 user'+seat+' 状态栏。');
-    if (/<\/?user\d|<status>/i.test(status.slice(8, -9))) throw new GenerationError('状态栏嵌套无效','回复中的状态栏标签嵌套无效。');
+    if (privateTag.test(status.slice(8, -9))) throw new GenerationError('状态栏嵌套无效','回复中的状态栏标签嵌套无效。');
     statuses.set(seat, status);
     return '';
   });
-  if (statuses.size !== ordered.length || /<\/?(?:status|user\d)(?:\s|>)/i.test(story)) {
+  if (statuses.size !== ordered.length || privateTag.test(story)) {
     const missing = ordered.filter(p => !statuses.has(p.seat)).map(p => 'user' + p.seat);
     if(!/<\/?(?:status|user\d)/i.test(reply))
       throw new GenerationError('未识别到状态栏','本次生成未得到可分发的回合回复。大厅收到的文本中没有可识别的玩家状态栏，具体原因尚未确认。');

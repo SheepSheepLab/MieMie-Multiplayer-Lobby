@@ -1,6 +1,6 @@
 // Use explicit transport fields and provider envelopes, never keywords in RP prose.
 export class GenerationError extends Error {
-  constructor(category,message) { super(message); this.category=category; }
+  constructor(category,message,notice=message) { super(message); this.category=category; this.notice=notice; }
 }
 
 export function httpStatus(error) {
@@ -23,7 +23,7 @@ export function providerFailure(log) {
   if(block && block!=='BLOCK_REASON_UNSPECIFIED')
     return new GenerationError('请求被拦截','模型接口报告本次请求被拦截。');
   if(log.含拒绝字段)return new GenerationError('接口拒绝生成','模型接口返回了拒绝生成的说明。');
-  if(code){
+  if(/^[45]\d\d$/.test(String(code))){
     const description={401:'未通过身份验证',403:'拒绝访问',404:'未找到请求的资源',413:'报告请求过大',429:'限制了本次请求',
       408:'超时',504:'网关超时',524:'超时'}[code]??'返回错误';
     return new GenerationError(String(code),'房主的模型接口'+description+'（'+code+'）。');
@@ -39,7 +39,8 @@ export function providerFailure(log) {
 
 export function classifyFailure(error,log,stage,reply) {
   if(stage==='回合处理与写入'){
-    return new GenerationError(stage,'处理或写入回合失败：'+(error?.message??String(error)));
+    return new GenerationError(stage,'处理或写入回合失败：'+(error?.message??String(error)),
+      '本轮回复处理或写入失败，请房主检查回合处理脚本和聊天存档。');
   }
   const reported=providerFailure(log);
   const genericReport=reported && ['接口错误','请求失败','没有响应正文'].includes(reported.category);
@@ -58,7 +59,8 @@ export function classifyFailure(error,log,stage,reply) {
   }
   if(/^(?:failed to fetch|networkerror when attempting to fetch resource\.?|load failed)$/i.test(error?.message??error))
     return new GenerationError('网络请求失败','酒馆未能完成网络请求。请检查房主的模型连接。');
-  return reported??new GenerationError('生成失败',error?.message || (typeof error==='string'&&error.trim()) || '本次生成失败，酒馆未提供具体原因。');
+  return reported??new GenerationError('生成失败',error?.message || (typeof error==='string'&&error.trim()) || '本次生成失败，酒馆未提供具体原因。',
+    stage==='原生回合存档确认'?'房主尚未确认本轮存档，请先核对保存结果。':'本次生成失败，请房主检查模型连接和本轮提示。');
 }
 
 const knownReasons=new Set([...filtered,'STOP','LENGTH','MAX_TOKENS','OTHER','TOOL_CALLS',

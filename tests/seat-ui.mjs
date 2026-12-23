@@ -91,8 +91,8 @@ try {
     });
   });
   assert.equal(await checkSeats(),true,'all four seats visible at 390 px');
-  assert.equal(await host.main.locator('.mm-seats + .mm-room-intro + .mm-invitation .mm-invite').count(),1);
-  assert.equal(await host.main.locator('.mm-seats + .mm-room-intro').count(),1);
+  assert.equal(await host.main.locator('.mm-seats + [data-inspector-slot]:empty + .mm-room-intro + .mm-invitation .mm-invite').count(),1);
+  assert.equal(await host.main.locator('.mm-seats + [data-inspector-slot]:empty + .mm-room-intro').count(),1);
   assert.equal(await host.main.locator('[data-act="open:action"],[data-act="open:chat"]').count(),0);
   await host.control('open:intro').click();
   assert.equal(await hostSheet.locator('.mm-room-description p').textContent(),roomIntro);
@@ -115,7 +115,9 @@ try {
   assert.equal(await hostSheet.locator('.mm-room-sheet-head button').count(),0);
   const modeGutters=await hostSheet.locator('.mm-room-page').evaluate(page=>{
     const row=page.firstElementChild.getBoundingClientRect(), rect=page.getBoundingClientRect();
-    return [row.top-rect.top,rect.bottom-row.bottom];
+    const {paddingTop,paddingBottom}=getComputedStyle(page);
+    const dockReserve=parseFloat(paddingBottom)-parseFloat(paddingTop);
+    return [row.top-rect.top,rect.bottom-row.bottom-dockReserve];
   });
   assert.ok(Math.abs(modeGutters[0]-modeGutters[1])<2,'mode cards have balanced vertical gutters');
   if(process.env.MIEMIE_ROOM_SETTINGS_SCREENSHOT)await host.main.screenshot({path:process.env.MIEMIE_ROOM_SETTINGS_SCREENSHOT});

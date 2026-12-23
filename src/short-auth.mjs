@@ -4,7 +4,7 @@ export const decode=s=>{if(typeof s!=='string'||!/^[\w-]+$/.test(s)||s.length>20
 export const nonce=()=>encode(crypto.getRandomValues(new Uint8Array(24)));
 export const fingerprint=async k=>encode(await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify({kty:k.kty,crv:k.crv,x:k.x,y:k.y}))));
 export function roomCode(){const n=new Uint32Array(1);do{crypto.getRandomValues(n);}while(n[0]>=4294800000);return String(100000+n[0]%900000);}
-export async function passwordKey(password,salt){if(typeof password!=='string'||password.length>64)throw Error('密码最多 64 个字符');const base=await crypto.subtle.importKey('raw',enc.encode(password),'PBKDF2',false,['deriveBits']);return encode(await crypto.subtle.deriveBits({name:'PBKDF2',salt:decode(salt),iterations:210000,hash:'SHA-256'},base,256));}
+export async function passwordKey(password,salt){if(typeof password!=='string')throw Error('密码必须是文本');const base=await crypto.subtle.importKey('raw',enc.encode(password),'PBKDF2',false,['deriveBits']);return encode(await crypto.subtle.deriveBits({name:'PBKDF2',salt:decode(salt),iterations:210000,hash:'SHA-256'},base,256));}
 export async function passwordSetup(password=''){return password?{salt:nonce(),key:null}:null;}
 export async function proof(key,transcript){const k=await crypto.subtle.importKey('raw',decode(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return encode(await crypto.subtle.sign('HMAC',k,enc.encode(transcript)));}
 export async function verifyProof(key,transcript,value){try{const k=await crypto.subtle.importKey('raw',decode(key),{name:'HMAC',hash:'SHA-256'},false,['verify']);return await crypto.subtle.verify('HMAC',k,decode(value),enc.encode(transcript));}catch{return false;}}

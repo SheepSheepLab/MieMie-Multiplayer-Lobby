@@ -9,7 +9,7 @@ type Point = {left: number; top: number};
 export type NativePresentation = {
   place(panel: HTMLElement): void;
   run(panel: HTMLElement, opening: boolean, returnDock?: Point): Promise<boolean>;
-  cancel(): void; release(): void; follow(): void; dispose(): void;
+  cancel(): void; release(): void; fitViewport(): void; dispose(): void;
 };
 export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonElement, bounds: () => NativeBounds,
   panelPosition?: () => Point | undefined, centered = false): NativePresentation {
@@ -22,7 +22,7 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
     animations.clear();
     for (const cleanup of [...cleanups]) cleanup();
   }
-  function fit(panel: HTMLElement) {
+  function fit(panel: HTMLElement, anchored = true) {
     const b = { ...bounds() };
     const o = orb.getBoundingClientRect(), css = host.getComputedStyle(panel);
     const safe = (side: string) => Math.max(10,parseFloat(css.getPropertyValue(`--mm-safe-${side}`)) || 0);
@@ -34,7 +34,7 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
     const width = Math.max(1, Math.min(parseFloat(css.getPropertyValue('--mm-window-width')) || 600, b.right + b.size - b.left));
     const height = Math.max(1, Math.min(parseFloat(css.getPropertyValue('--mm-window-height')) || 780, b.bottom + b.size - b.top));
     const sideLeft = o.left + o.width / 2 > (b.left + b.right + b.size) / 2 ? o.left - width - 12 : o.right + 12;
-    const preferred=panelPosition?.();
+    const preferred=anchored ? panelPosition?.() : panel.getBoundingClientRect();
     const anchorLeft = centered ? o.left + (o.width - width) / 2 : sideLeft;
     const left = Math.max(b.left, Math.min(b.right + b.size - width, preferred?.left ?? anchorLeft));
     const top = Math.max(b.top, Math.min(b.bottom + b.size - height, preferred?.top ?? o.top + o.height / 2 - height / 2));
@@ -103,7 +103,8 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
   }
   async function run(panel: HTMLElement, opening: boolean, returnDock?: Point) {
     if (disposed || !orb.isConnected) return false;
-    const epoch = generation; activePanel = panel; fit(panel);
+    const epoch = generation; activePanel = panel;
+    if (opening) fit(panel);
     const header = opening ? panel.querySelector<HTMLImageElement>('[data-tool-icon]') : null;
     const hero = header && typeof panel.animate === 'function' && !reduced() ? prepareHeader(panel,header) : null;
     const r = panel.getBoundingClientRect(), o = orb.getBoundingClientRect();
@@ -151,7 +152,7 @@ export function createNativeFloatingPresentation(host: Window, orb: HTMLButtonEl
   }
   function release() { cancel(); activePanel = null; }
   return Object.freeze({ place(panel) { if (!disposed) { activePanel = panel; fit(panel); } }, run, cancel, release,
-    follow() { if (activePanel && !activePanel.hidden) fit(activePanel); },
+    fitViewport() { if (activePanel && !activePanel.hidden) fit(activePanel, false); },
     dispose() { if (disposed) return; disposed = true; release(); },
   });
 }

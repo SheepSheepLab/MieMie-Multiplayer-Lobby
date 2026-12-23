@@ -242,18 +242,10 @@ try {
   const mapReady=guest.main.getByRole('button',{name:'房间资源',exact:true})
     .or(guest.main.getByText('地图已同步 · 联机对话已打开'));
   const mapError=guest.main.locator('[data-act="map-retry"]');
-  async function approveMap(){
-    const carrier=guest.main.locator('[data-room-character]');
-    if(await carrier.isVisible()&&!await carrier.inputValue())await carrier.selectOption({index:0});
-    await confirmMap.click();
-    const approval=guest.page.locator('.TH-popup .popup-button-ok:visible').first();
-    await Promise.race([approval.waitFor(),mapReady.waitFor({state:'attached'})]);
-    if(await approval.isVisible())await approval.click();
-    await guest.open();
-  }
   await confirmMap.or(mapReady).or(mapError).first().waitFor();
   assert.equal(await mapError.isVisible(),false,await guest.main.innerText());
-  if(await confirmMap.isVisible())await approveMap();
+  assert.equal(await confirmMap.count(),0);
+  assert.equal(await guest.main.locator('[data-room-character]').count(),0);
   await mapReady.waitFor();
   try{await guest.page.waitForFunction(()=>!!window.__syncProbe?.port?.channelId);}catch(error){
     for(const client of [host,guest]){
@@ -280,11 +272,7 @@ try {
   await host.click('start');
   const enter=host.page.getByRole('button',{name:'踏入故事'});
   await Promise.race([enter.waitFor({timeout:25000}),confirmMap.waitFor({timeout:25000})]);
-  if(await confirmMap.isVisible()){
-    await approveMap();
-    await mapReady.waitFor();
-    await host.click('start');
-  }
+  assert.equal(await confirmMap.count(),0);
   try{await enter.click({timeout:25000});}catch(error){console.error('room before opening',await host.main.innerText(),await guest.main.innerText());throw error;}
   await guest.page.getByRole('button',{name:'踏入故事'}).click();
   await host.main.waitFor({state:'hidden'});

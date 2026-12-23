@@ -84,3 +84,27 @@ test('揭棋服务端认输与提和限制、私有身份和超时暂停',()=>{
   refreshGameTable(room,players(),now+211000);
   assert.equal(room.state.gameTable.result.reason,'timeout');
 });
+
+test('揭棋连续实走同一目标，前六次可走，第七次拦截，换着后重新计数',()=>{
+  for(const [target,pieces,moves] of [
+    ['b4',[[9,'rr9']],[[9,0],[4,13],[0,9],[13,4]]],
+    ['b29',[[9,'rr9'],[29,'bn29']],[[9,27],[29,12],[27,9],[12,29]]],
+  ]){
+    let m=compose(pieces);
+    for(let i=0;i<12;i++){
+      const [from,to]=moves[i%4];
+      assert.ok(jieqiTargets(jieqi.view(m),m.turn,from).includes(to));
+      m=playJieqi(m,m.turn,from,to);
+      assert.equal(m.threats.r[target].count,1+Math.floor(i/2));
+    }
+    const [from,to]=moves[0],before=structuredClone(m);
+    assert.ok(!jieqiTargets(jieqi.view(m),'r',from).includes(to));
+    assert.throws(()=>playJieqi(m,'r',from,to),/长将长捉/);
+    assert.deepEqual(m,before);
+    m=playJieqi(m,'r',85,76);
+    assert.equal(m.threats.r[target],undefined);
+    m=playJieqi(m,'b',4,3);
+    m=playJieqi(m,'r',from,to);
+    assert.equal(m.threats.r[target].count,1);
+  }
+});

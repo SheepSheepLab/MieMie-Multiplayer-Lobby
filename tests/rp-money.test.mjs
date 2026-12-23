@@ -48,8 +48,8 @@ test('咩咩状态栏只替换单一金钱字段，识别全角、铜银金白�
   assert.throws(()=>defineCurrency('铜币','1 金币=100 银币'),/同一最小币种/);
 });
 
-test('八种桌局按各自倍率、有上限和零和舍入，取消与和棋立即释放押注',()=>{
-  for(const id of ['xiangqi','sevens','landlord','fast','holdem','blackjack','sichuan','riichi']) {
+test('九种桌局按各自倍率、有上限和零和舍入，取消与和棋立即释放押注',()=>{
+  for(const id of ['xiangqi','jieqi','sevens','landlord','fast','holdem','blackjack','sichuan','riichi']) {
     const terms=stakeSettings(id,{stake:{amount:101}});
     const result=stakeDeltas(terms,{points:[-10_000,-123,241,9882],reason:'settled'},4);
     assert.ok(result[0]<0&&result[1]<0&&result[2]+result[3]>0);
@@ -200,4 +200,148 @@ test('八种实际桌局的出牌、终局或认输均通过同一存档结算�
     refreshGameTable(room,roster(),10000);
     assert.equal(room.state.rpMoney.transactions.length,1,game);
   }
+});
+
+test('超过十亿的本金从开桌到恢复都以 JSON 数字精确记录',()=>{
+  const amount=3_002_399_751_580_329;
+  const f=fixture([String(amount*2),String(amount*2)]);
+  f.setTable({amount});
+  f.send(0,'start');
+  assert.equal(f.view(0).stake.locked,amount);
+  f.send(1,'resign');
+  const restored=Room.restore(JSON.parse(JSON.stringify(f.room.state)));
+  assert.deepEqual(f.ids.map(id=>restored.state.rpMoney.accounts[id].balance),[amount*3,amount]);
+  assert.equal(restored.state.rpMoney.transactions.length,1);
+  assert.equal(f.view(1).stake.delta,-amount);
+});
+
+test('倍率和余额的边界按最小币种计算，不接受有损换算',()=>{
+  const max=Number.MAX_SAFE_INTEGER;
+  const unit=defineCurrency('铜','金=4503599627370495 铜');
+  assert.equal(readMoney(status('2金 1铜'),unit).balance,max);
+  assert.equal(formatMoney(max,unit),'2金 1铜');
+  for(const text of ['2金 2铜','3金','9007199254740993铜'])
+    assert.equal(readMoney(status(text),unit),null);
+  assert.throws(()=>defineCurrency('铜','金=4503599627370496 银\n银=2 铜'),/精确/);
+  assert.throws(()=>defineCurrency('铜','金=9007199254740993 铜'),/精确/);
+  assert.equal(stakeSettings('xiangqi',{stake:{amount:max}}).max,max);
+  assert.throws(()=>stakeSettings('landlord',{stake:{amount:2**49}}),/最高赔付/);
+  for(const amount of [max+1,-1,0,1.5,Infinity,NaN,'100']) assert.throws(()=>stakeSettings('xiangqi',{stake:{amount}}));
+});
+
+test('总奖池超出安全范围时，仍能准确分配到各自安全的数值余额',()=>{
+  const amount=Number.MAX_SAFE_INTEGER;
+  const terms=stakeSettings('xiangqi',{stake:{amount}});
+  assert.deepEqual(stakeDeltas(terms,{points:[-1,-1,17,17]},4),[-amount,-amount,amount,amount]);
+  const shares=stakeDeltas(terms,{points:[-1,7,7]},3);
+  assert.deepEqual(shares,[-amount,4503599627370496,4503599627370495]);
+  assert.throws(()=>stakeDeltas(terms,{points:[-1,-1,1]},3),/精确/);
+});
+
+test('两人桌可结算到安全整数最大值，多一枚会在开打前提示',()=>{
+  const max=Number.MAX_SAFE_INTEGER;
+  const f=fixture([String(max-1),'1']);
+  f.setTable({amount:1}); f.send(0,'start'); f.send(1,'resign');
+  assert.deepEqual(f.balances(),[max,0]);
+  const unsafe=fixture([String(max),'1']);
+  unsafe.setTable({amount:1},false);
+  assert.throws(()=>{for(const seat of [0,1]) unsafe.send(seat,'ready',{ready:true,acceptStake:true});unsafe.send(0,'start');},/超出安全整数/);
+  assert.equal(unsafe.room.state.rpMoney,undefined);
+});
+
+test('currency definitions retain long names and more than nine units with deterministic rates',()=>{
+  const names=Array.from('甲乙丙丁戊己庚辛壬癸子丑寅').map(name=>name+'纪念'.repeat(12)+'币');
+  const lines=names.slice(1).map((name,i)=>name+'=10 '+names[i]);
+  const currency=defineCurrency(names[0],lines.join('\n'));
+  assert.equal(currency.units.length,names.length);
+  assert.deepEqual(currency,defineCurrency(names[0],lines.reverse().join('\n')));
+  const sum=readMoney(status('1'+names.at(-1)+' 1'+names[0]),currency).balance;
+  assert.equal(sum,1000000000001);
+  assert.equal(formatMoney(sum,currency),'1'+names.at(-1)+' 1'+names[0]);
+});
+
+test('揭棋逐着走满七回合后认输，大额本金只结算一次并按原整数恢复',()=>{
+  const amount=1_234_567_891;
+  const f=fixture(Array(2).fill(String(amount*2)));
+  f.send(0,'open',{game:'jieqi',stake:{amount}});
+  for(const seat of [0,1]) f.send(seat,'ready',{ready:true,acceptStake:true});
+  f.send(0,'start');
+  assert.throws(()=>f.send(0,'resign'),/七回合/);
+  for(let ply=0;ply<14;ply++){
+    const [from,to]=[[85,76],[4,13],[76,85],[13,4]][ply%4];
+    f.send(ply%2,'play',{from,to});
+  }
+  assert.equal(f.view(0).match.ply,14);
+  assert.throws(()=>f.send(1,'resign'),/轮到自己/);
+  const prior=f.view(0);
+  assert.equal(prior.stake.locked,amount);
+  assert.equal(prior.match.secrets,undefined);
+  f.send(0,'resign');
+  assert.throws(()=>f.send(0,'resign',{},prior));
+  refreshGameTable(f.room,f.roster(),Date.now());
+  assert.equal(f.view(0).phase,'finished');
+  assert.deepEqual(f.balances(),[amount,3*amount]);
+  const restored=Room.restore(JSON.parse(JSON.stringify(f.room.state)));
+  assert.equal(restored.state.rpMoney.transactions.length,1);
+  assert.deepEqual(f.ids.map(id=>restored.state.rpMoney.accounts[id].balance),f.balances());
+});
+
+test('个人积分等币名按原名记账，同时支持枚和个作量词',()=>{
+  for(const name of ['个人积分','枚','个','个性币','枚数券']) {
+    const unit=defineCurrency(name);
+    for(const n of [0,1,1_234_567_891]) {
+      const written=writeMoney(status('0'),{balance:n,named:true,change:{delta:-5,reason:'牌桌结算'}},unit);
+      assert.deepEqual(readMoney(written,unit),{balance:n,named:true,delta:-5,reason:'牌桌结算'},name);
+    }
+  }
+  const regular=defineCurrency('铜','金=10铜');
+  assert.equal(readMoney(status('3个金 8枚 铜'),regular).balance,38);
+  // A unit starting with a measure word can coexist with the shorter unit.
+  const pair=defineCurrency('积分','个积分=10积分');
+  for(const n of [1,10,23])assert.equal(readMoney(status(formatMoney(n,pair)),pair).balance,n);
+  assert.equal(readMoney(status('2个 积分'),pair).balance,2);
+});
+
+test('货币名称兼容多词、符号及组合文字，按原整数往返',()=>{
+  for(const [base,other] of [['Gold Coin','Magic Crystal'],['₹','रुपया'],['🪙','✨'],['銀・貨','金・貨']]){
+    const c=defineCurrency(base,'1 '+other+' = 100 '+base);
+    for(const n of [0,1,250,1_234_567_891,Number.MAX_SAFE_INTEGER]) {
+      const text=formatMoney(n,c);
+      assert.deepEqual(readMoney(status(text),c),{balance:n,named:true,delta:null,reason:''});
+    }
+  }
+  for(const text of ['<status>','金\n银','2金币','{{user}}','-2','1.5','金币=银币'])
+    assert.throws(()=>defineCurrency(text));
+});
+test('正整数等价支持一比一的不同币名，最低单位仍按选定的名字写回',()=>{
+  const exchange='1 代币 = 1 星币\n1 金币 = 100 代币';
+  const c=defineCurrency('星币',exchange);
+  assert.equal(formatMoney(201,c),'2金币 1星币');
+  assert.equal(readMoney(status('1金币 10星币 20代币'),c).balance,130);
+  assert.equal(readMoney(status('25代币 (+12代币 奖励)'),c).delta,12);
+  assert.equal(defineCurrency('',exchange).base,'星币');
+  for(const bad of ['代币=0星币','代币=-2星币','星币=1星币','甲=1乙\n乙=1甲','甲=1星币\n甲=2星币'])
+    assert.throws(()=>defineCurrency('星币',bad));
+});
+
+test('等值币种从房主和来宾确认到结算和重进，保持金额、名称和隐私',()=>{
+  const f=fixture(['4000000000个人积分','2050000000🪙','450个人积分'],3);
+  const amount=1_000_000_001;
+  f.setTable({amount,base:'个人积分',rates:'🪙 = 1 个人积分'});
+  for(const seat of [0,1,2]){
+    assert.deepEqual(f.view(seat).stake.currency,defineCurrency('个人积分','🪙=1个人积分'));
+  }
+  assert.equal(f.view(2).stake.mine,null);
+  f.send(0,'start');
+  f.send(1,'resign');
+  const restored=Room.restore(JSON.parse(JSON.stringify(f.room.state)));
+  const expected=[5_000_000_001,1_049_999_999];
+  for(const seat of [0,1]){
+    const wallet=restored.state.rpMoney;
+    assert.equal(wallet.accounts[f.ids[seat]].balance,expected[seat]);
+    assert.equal(readMoney(f.owned(seat).status,wallet.currency).balance,expected[seat]);
+    assert.ok(f.owned(seat).status.includes(expected[seat]+'个人积分'));
+  }
+  assert.doesNotMatch(JSON.stringify(f.room.view(f.ids[2])),/5000000001|1049999999/);
+  assert.equal(restored.state.rpMoney.transactions.length,1);
 });

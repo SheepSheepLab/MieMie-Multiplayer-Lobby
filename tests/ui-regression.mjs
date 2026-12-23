@@ -26,8 +26,15 @@ try{
   window.headerFixture={context,emit(key){for(const fn of events.get(eventTypes[key])??[])fn('test event payload');},
    count:key=>key?(events.get(eventTypes[key])?.size??0):[...events.values()].reduce((sum,group)=>sum+group.size,0)};
  });
- await page.addScriptTag({url:'/lobby.js'});const panel=page.locator('.mm-main');const orb=page.locator('[data-lobby-main]');await orb.waitFor();assert.equal(await panel.isHidden(),true);await page.addScriptTag({url:'/lobby.js'});assert.equal(await panel.count(),1);assert.equal(await panel.isHidden(),true);await orb.click();await panel.locator('[data-act="settings"]').waitFor();await page.locator('.mm-main[data-surface-state="open"]').waitFor();
+ await page.evaluate(()=>localStorage.setItem('miemie_multiplayer_lobby_launcher_appearance_v1',JSON.stringify({size:115,tucked:false})));
+ await page.addScriptTag({url:'/lobby.js'});const panel=page.locator('.mm-main');const orb=page.locator('[data-lobby-main]');await orb.waitFor();assert.equal(await orb.evaluate(n=>n.style.width),'51.2px');assert.equal(await panel.isHidden(),true);await page.addScriptTag({url:'/lobby.js'});assert.equal(await panel.count(),1);assert.equal(await panel.isHidden(),true);await orb.click();await panel.locator('[data-act="settings"]').waitFor();await page.locator('.mm-main[data-surface-state="open"]').waitFor();
  assert.equal(await panel.locator('header h2').innerText(),'咩咩联机大厅 '+version);
+ const homeDock=panel.locator('.mm-main-body > footer');
+ assert.equal(await homeDock.locator('[data-act="entry:join"]').count(),1,'the join page switch lives beside return in the floating dock');
+ assert.equal(await homeDock.locator('[data-act="entry:create"]').count(),1,'the create page switch lives beside return in the floating dock');
+ assert.equal(await homeDock.locator('[data-act="entry:join"]').getAttribute('aria-pressed'),'true');
+ assert.equal(Math.round((await panel.locator('.mm-lobby-header').boundingBox()).height),49);
+ assert.equal(Math.round((await homeDock.locator('[data-act="close"]').boundingBox()).height),44);
  const subtitle=panel.locator('.mm-subtitle');
  assert.equal(await subtitle.innerText(),'请打开单人角色聊天');
  await page.evaluate(()=>{headerFixture.context.characterId=0;headerFixture.emit('CHAT_CHANGED');});
@@ -79,7 +86,15 @@ try{
  await page.evaluate(()=>{headerFixture.context.getCurrentChatId=()=> 'fixture-chat';headerFixture.emit('CHAT_CHANGED');});
  assert.equal(await panel.locator('[data-act="host"]').isEnabled(),true);
  await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop=350);const scroll=await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop);
- await settings.click();assert.equal(await page.locator('.mm-frame').evaluate(e=>e.inert),true);await page.locator('[data-setting="size"]').fill('125');await page.locator('[data-setting="tucked"]').click();assert.equal(await page.locator('[data-size-value]').innerText(),'125%');assert.equal(await page.locator('[data-setting="tucked"]').getAttribute('aria-checked'),'true');
+ await settings.click();assert.equal(await page.locator('.mm-frame').evaluate(e=>e.inert),true);const sizeInput=page.locator('[data-setting="size"]');
+ assert.deepEqual(await sizeInput.evaluate(n=>[n.min,n.value,n.max]),['75','100','125']);
+ assert.equal(await page.locator('.mm-size-stops').textContent(),'75%100%125%');
+ for(const percent of [75,91,100,125]){
+  await sizeInput.fill(String(percent));
+  assert.equal(await orb.evaluate(n=>parseFloat(n.style.width)),51.2*percent/100);
+  assert.equal(await sizeInput.getAttribute('aria-valuetext'),percent+'%');
+ }
+ await page.locator('[data-setting="tucked"]').click();assert.equal(await page.locator('[data-size-value]').innerText(),'125%');assert.equal(await page.locator('[data-setting="tucked"]').getAttribute('aria-checked'),'true');
  await page.waitForTimeout(250);await panel.screenshot({path:`test-results/settings-${version}.png`});
  await page.locator('[data-settings-back]').click();await page.locator('.mm-settings-layer').waitFor({state:'hidden'});assert.equal(await settings.evaluate(e=>e===document.activeElement),true);assert.equal(await page.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');assert.equal(await panel.locator('[data-scroll="lobby"]').evaluate(e=>e.scrollTop),scroll);
  await settings.click();await page.keyboard.press('Escape');await page.locator('.mm-settings-layer').waitFor({state:'hidden'});assert.equal(await panel.isVisible(),true);
@@ -103,8 +118,27 @@ try{
  await veil.waitFor({state:'detached'});assert.equal(await page.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');
  await page.addScriptTag({url:'/lobby.js'});assert.equal(await panel.count(),1);
  await page.setViewportSize({width:390,height:844});await settings.click();await panel.locator('.mm-settings-layer').evaluate(node=>Promise.allSettled(node.getAnimations().map(a=>a.finished)));await panel.screenshot({path:`test-results/settings-mobile-${version}.png`});const bounds=await page.locator('.mm-settings-dialog').boundingBox();assert.ok(bounds.x>=0&&bounds.x+bounds.width<=390&&bounds.y>=0&&bounds.y+bounds.height<=844);
- await page.setViewportSize({width:320,height:700});
+ await page.setViewportSize({width:320,height:430});
  await page.locator('[data-settings-back]').click();
+ await page.locator('.mm-settings-layer').waitFor({state:'hidden'});
+ const compactDock=homeDock.locator('.mm-lobby-dock-shell');
+ const compactBounds=await compactDock.boundingBox();
+ const compactPanel=await panel.boundingBox();
+ assert.equal(Math.round(compactBounds.height),46);
+ assert.ok(compactBounds.x>=compactPanel.x&&compactBounds.x+compactBounds.width<=compactPanel.x+compactPanel.width);
+ assert.equal(Math.round(compactPanel.y+compactPanel.height-compactBounds.y-compactBounds.height),12);
+ const activeEntry=homeDock.locator('[data-act="entry:create"]');
+ assert.equal(await activeEntry.getAttribute('aria-pressed'),'true');
+ assert.ok((await activeEntry.boundingBox()).width>=76);
+ await panel.locator('[data-scroll="lobby"]').evaluate(el=>el.scrollTop=el.scrollHeight);
+ const submitBounds=await panel.locator('[data-act="host"]').boundingBox();
+ assert.ok(submitBounds.y+submitBounds.height<=compactBounds.y,'the last form action scrolls fully above the dock');
+ await panel.screenshot({path:`test-results/lobby-short-mobile-${version}-${browserLabel}.png`});
+ await homeDock.locator('[data-act="entry:join"]').click();
+ assert.equal(await homeDock.locator('[data-act="entry:join"]').getAttribute('aria-pressed'),'true');
+ assert.equal(await panel.locator('[data-act="join"]').isVisible(),true);
+ await activeEntry.click();
+ assert.equal(await panel.locator('[data-field="title"]').inputValue(),'未发送的房间草稿');
  const mobileHeader=await panel.locator('header').evaluate(header=>{
   const name=header.querySelector('h2'), text=header.querySelector('.mm-subtitle');
   return {headingFits:name.scrollWidth<=name.clientWidth, subtitleFits:text.scrollWidth<=text.clientWidth,
@@ -114,5 +148,6 @@ try{
  await page.evaluate(()=>window.__miemieMultiplayerLobbyV1.dispose());
  assert.equal(await page.evaluate(()=>headerFixture.count()),0);
  await page.reload();await page.addScriptTag({url:'/lobby.js'});await orb.waitFor();assert.equal(await panel.isHidden(),true);
+ assert.equal(await orb.evaluate(n=>n.style.width),'64px');
  await page.evaluate(()=>window.__miemieMultiplayerLobbyV1.dispose());assert.equal(await panel.count(),0);assert.equal(await page.locator('[data-miemie-multiplayer-lobby-native]').count(),0);assert.deepEqual(errors,[]);console.log('PASS shared title / Tavern character changes / top-right settings / bottom return / modal focus / draft and scroll preservation / Escape / reopen / single instance / closed on refresh / mobile / cleanup');
 }finally{await browser?.close();server.close();}

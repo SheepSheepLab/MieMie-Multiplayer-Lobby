@@ -7,7 +7,6 @@ import northBack from '../assets/table/wall-north.png';
 import eastBack from '../assets/table/wall-east.png';
 import westBack from '../assets/table/wall-west.png';
 import riichi from '../assets/riichi/actions.png';
-import compass from '../assets/riichi/compass.png';
 
 export const directions = ['south', 'east', 'north', 'west'] as const;
 export type Direction = typeof directions[number];
@@ -17,7 +16,7 @@ export const sideways = (side: Direction) => directions[(directions.indexOf(side
 const art = {
   hand, north, south, east, west,
   'back-north': northBack, 'back-east': eastBack, 'back-west': westBack,
-  commands: riichi, compass,
+  commands: riichi,
 };
 
 export function setTileArt(element: HTMLElement) {

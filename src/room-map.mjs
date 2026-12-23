@@ -2,7 +2,6 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal: true});
 export const MAP_CHUNK_SIZE = 12000;
 export const MAP_CHUNK_WINDOW = 8;
-const maxBytes = 16 * 1024 * 1024;
 const sha256 = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
   byte => byte.toString(16).padStart(2, '0')).join('');
 const keyPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -10,6 +9,10 @@ const isRecord = value => value && typeof value === 'object' && !Array.isArray(v
 const stableJSON = value => JSON.stringify(value, (_key, item) => isRecord(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 export const resourceHash = value => sha256(encoder.encode(stableJSON(value)));
+
+// Tavern Helper can open the parent window's IndexedDB from its script iframe.
+// PeerJS only packs plain objects created in the script's own realm.
+const localStoredValue=value=>value&&typeof value==='object'&&!(value instanceof Object)?structuredClone(value):value;
 
 export function toBase64(bytes) {
   let raw = '';
@@ -22,7 +25,7 @@ export const fromBase64 = value => Uint8Array.from(atob(value), char => char.cha
 
 export function validateMapDescriptor(map) {
   if (!isRecord(map) || !/^[a-f0-9]{64}$/.test(map.hash) || !Number.isSafeInteger(map.bytes)
-      || map.bytes < 1 || map.bytes > maxBytes) throw Error('房主提供的地图大小或校验值无效');
+      || map.bytes < 1) throw Error('房主提供的地图大小或校验值无效');
   return Math.ceil(4 * Math.ceil(map.bytes / 3) / MAP_CHUNK_SIZE);
 }
 
@@ -95,7 +98,6 @@ export function sharedRoomMap(map){return {...map,...(map.globalScripts?{globalS
 
 export async function encodeRoomMap(map) {
   const bytes = encoder.encode(stableJSON(sharedRoomMap(map)));
-  if (bytes.length > maxBytes) throw Error('地图包含的资源超过 16 MB，请缩小图片或移除过大的附件');
   const descriptor = {hash: await sha256(bytes), bytes: bytes.length};
   return {descriptor, data: toBase64(bytes)};
 }
@@ -119,21 +121,23 @@ export async function decodeRoomMap(descriptor, data) {
 }
 
 export function validateRoomMap(map){
-  if ((map?.globalRegexes !== undefined && !Array.isArray(map.globalRegexes)) || (map?.opening !== undefined && typeof map.opening !== 'string') || map?.schema !== 1 || !keyPattern.test(map.roomId) || !isRecord(map.card?.data)
+  if ((map?.hasOpening !== undefined && typeof map.hasOpening !== 'boolean') || (map?.globalRegexes !== undefined && !Array.isArray(map.globalRegexes)) || (map?.opening !== undefined && typeof map.opening !== 'string') || map?.schema !== 1 || !keyPattern.test(map.roomId) || !isRecord(map.card?.data)
       || typeof map.card.data.name !== 'string' || !map.card.data.name.trim()
-      || map.card.data.name.length > 300 || typeof map.avatar !== 'string'
-      || !Array.isArray(map.books) || map.books.length > 64
-      || !map.books.every(book => typeof book?.name === 'string' && book.name.trim() && book.name.length<=200
-        && !/[/\\\x00-\x1f]/.test(book.name) && isRecord(book.data?.entries))
+      || typeof map.avatar !== 'string'
+      || !Array.isArray(map.books)
+      || !map.books.every(book => typeof book?.name === 'string' && book.name.trim()
+        && !/[/\\\x00-\x1f]/.test(book.name) && (isRecord(book.data?.entries)||Array.isArray(book.data?.entries)))
       || !map.links || !Array.isArray(map.links.additional)) throw Error('同步的角色卡或世界书格式无效');
   if(map.globalScripts!==undefined&&!Array.isArray(map.globalScripts)
     ||map.links.global!==undefined&&!Array.isArray(map.links.global)
     ||map.sharedHistory!==undefined&&(!Array.isArray(map.sharedHistory)||!map.sharedHistory.every(m=>typeof m?.mes==='string'&&typeof m.name==='string'&&typeof m.is_user==='boolean')))throw Error('房间资源格式无效');
+  const bookNames = new Set(map.books.map(book => book.name));
+  if(bookNames.size!==map.books.length)throw Error('同一张地图有多份相同文件名的世界书，无法确定绑定目标');
   for (const name of [map.links.primary, map.links.chat, ...map.links.additional,...(map.links.global??[])]) {
-    if (name !== null && !map.books.some(book => book.name === name)) throw Error('地图缺少引用的世界书');
+    if (name !== null && !bookNames.has(name)) throw Error('地图缺少引用的世界书');
   }
   if (map.preset && (typeof map.preset.name !== 'string' || !map.preset.name.trim()
-      || map.preset.name.length > 200 || /[/\\\x00-\x1f]/.test(map.preset.name)
+      || /[/\\\x00-\x1f]/.test(map.preset.name)
       || !isRecord(map.preset.data?.settings) || !Array.isArray(map.preset.data.prompts)
       || !Array.isArray(map.preset.data.prompts_unused))) throw Error('同步的预设格式无效');
   return map;
@@ -147,7 +151,7 @@ export function roomMapAssets(map) {
     for (const item of items) {
       const active = enabled && item?.enabled !== false;
       if (typeof item?.content === 'string') {
-        scripts.push(String(item.name || '未命名脚本').slice(0, 100));
+        scripts.push(String(item.name || '未命名脚本'));
         if (active) enableScripts = true;
       }
       if (Array.isArray(item?.scripts)) visit(item.scripts,active);
@@ -193,11 +197,76 @@ export function createRoomMapStore(indexedDB) {
     return new Promise((resolve, reject) => {
       const transaction = db.transaction('maps', mode);
       const request = run(transaction.objectStore('maps'));
-      transaction.oncomplete = () => resolve(request.result);
+      transaction.oncomplete = () => {
+        try { resolve(localStoredValue(request.result)); }
+        catch(error) { reject(error); }
+      };
       transaction.onabort = () => reject(transaction.error?.name==='QuotaExceededError' ? Error('本机存储空间不足。请释放空间后重新同步，已下载的资源会保留。') : transaction.error || Error('地图存储失败'));
     });
   }
+  const hostIndex='host-state-index';
+  const hostKey=id=>'host-state:'+id;
+  async function writeHost(id,expected,saved,signal,inventory,attachment){
+    const db=await database();
+    signal?.throwIfAborted();
+    return new Promise((resolve,reject)=>{
+      const transaction=db.transaction('maps','readwrite'),store=transaction.objectStore('maps');
+      let failure,index;
+      const abort=()=>{
+        try{transaction.abort();}catch{/* The transaction has already finished. */}
+      };
+      signal?.addEventListener('abort',abort,{once:true});
+      const previous=store.get(hostKey(id));
+      previous.onsuccess=()=>{
+        if((previous.result?.state?.revision??null)!==expected){
+          failure=Error('房间存档已在其他窗口更新，请重新打开房间');
+          abort();
+          return;
+        }
+        const request=store.get(hostIndex);
+        request.onsuccess=()=>{
+          try{
+            const prior=localStoredValue(request.result)??{current:null,rooms:[]};
+            const rooms=prior.rooms.filter(row=>row.id!==id);
+            if(saved){
+              const {title,phase,round}=saved.state;
+              rooms.unshift({id,title,round,role:'host',ended:phase==='ended'});
+              store.put(saved,hostKey(id));
+              if(inventory!==undefined)store.put(inventory,'inventory:'+id);
+              // The host-only outbox and its bytes must survive a reload together.
+              if(attachment)store.put(attachment.bytes,'attachment:script-v2:'+id+':'+attachment.hash);
+            }else store.delete(hostKey(id));
+            const old=previous.result?.state?.nativePrepared?.shares;
+            if(old?.length){
+              const discarded=new Set(old.map(row=>row.hash));
+              for(const row of saved?.state.nativePrepared?.shares??[])discarded.delete(row.hash);
+              if(discarded.size){
+                // A promoted, public or directed record can still share these bytes.
+                const sync=saved?.state.scriptSync;
+                for(const row of sync?.messages??[])discarded.delete(row.hash);
+                for(const row of sync?.directed??[])discarded.delete(row.hash);
+                for(const hash of discarded)store.delete('attachment:script-v2:'+id+':'+hash);
+              }
+            }
+            index={current:saved?id:prior.current===id?null:prior.current,rooms};
+            store.put(index,hostIndex);
+          }catch(error){
+            failure=error;
+            abort();
+          }
+        };
+      };
+      transaction.oncomplete=()=>{signal?.removeEventListener('abort',abort);resolve(index);};
+      transaction.onabort=()=>{
+        signal?.removeEventListener('abort',abort);
+        reject(failure??signal?.reason??transaction.error??Error('房间存档保存已中止'));
+      };
+    });
+  }
   return {
+    readHostIndex: async()=>await access('readonly',store=>store.get(hostIndex))??{current:null,rooms:[]},
+    readHost: id=>access('readonly',store=>store.get(hostKey(id))),
+    writeHost,
     async roomAssetHashes(room){
       const prefix='room-asset:'+room+':';
       const keys=await access('readonly',store=>store.getAllKeys(IDBKeyRange.bound(prefix,prefix+'\uffff')));
@@ -212,6 +281,7 @@ export function createRoomMapStore(indexedDB) {
         const prefix='room-asset:'+roomId+':';
         store.delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
         store.delete('isolated:'+roomId);
+        store.delete('carrier:'+roomId);
         store.delete('guest-branch:'+roomId);
         for(const prefix of ['attachment:script-v2:'+roomId+':','attachment:'+roomId+':','host:'+roomId+':']){
           store.delete(IDBKeyRange.bound(prefix,prefix+'\uffff'));
@@ -225,26 +295,19 @@ export function createRoomMapStore(indexedDB) {
         return index;
       });
     },
-    async saveAttachment(roomId,hash,bytes,maxBytes) {
+    async saveAttachment(roomId,hash,bytes) {
       const db=await database();
       return new Promise((resolve,reject)=>{
         const transaction=db.transaction('maps','readwrite'),store=transaction.objectStore('maps');
         const key='attachment-index:'+roomId, request=store.get(key);
-        let failure;
         request.onsuccess=()=>{
           const entries=request.result??{};
-          const total=Object.values(entries).reduce((sum,size)=>sum+size,0)-(entries[hash]??0)+bytes.byteLength;
-          if(total>maxBytes){
-            failure=Error('联机对话的附件存储已达到 128 MiB');
-            transaction.abort();
-            return;
-          }
           entries[hash]=bytes.byteLength;
           store.put(entries,key);
           store.put(bytes,'attachment:'+roomId+':'+hash);
         };
         transaction.oncomplete=()=>resolve();
-        transaction.onabort=()=>reject(failure||transaction.error||Error('无法保存联机附件'));
+        transaction.onabort=()=>reject(transaction.error||Error('无法保存联机附件'));
       });
     },
   };

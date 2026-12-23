@@ -13,7 +13,7 @@ async function loadViews(file){
  const source=await readFile(file,'utf8');
  const {outputFiles}=await build({
   stdin:{contents:source,loader:'ts',resolveDir:resolve('src'),sourcefile:'views.ts'},
-  bundle:true,write:false,format:'iife',globalName:'RoundView',loader:{'.png':'dataurl'},
+  bundle:true,write:false,format:'iife',globalName:'RoundView',loader:{'.png':'dataurl','.jpg':'dataurl'},
  });
  await page.addScriptTag({content:outputFiles[0].text});
  return page.evaluateHandle(()=>window.RoundView);
@@ -41,7 +41,10 @@ async function measure(view,rounds,stableRefreshes,showHistory=false){
   panel.replaceChildren();
   paint();
   panel.querySelector('.mm-inline-round').open=true;
-  panel.querySelector('[data-detail="history"]').open=showHistory;
+  // The old view is measured with its optional history both closed and open.
+  // The current panel must never build a second copy in either workload.
+  const legacy=panel.querySelector('[data-detail="history"]');
+  if(legacy)legacy.open=showHistory;
   for(let i=0;i<12;i++)paint();
   const times=[];
   for(let sample=0;sample<9;sample++){
@@ -59,7 +62,7 @@ async function measure(view,rounds,stableRefreshes,showHistory=false){
    const history=panel.querySelector('[data-action-history]');
    history.innerHTML=render.actionHistory(state);
   }
-  return {milliseconds:times[4],nodes,bundledHistory,visibleHistory:panel.querySelectorAll('.mm-story').length};
+  return {milliseconds:times[4],nodes,bundledHistory,historySlot:!!legacy,dataRows:state.view.results.length,visibleHistory:panel.querySelectorAll('.mm-story').length};
  },{view,rounds,stableRefreshes,showHistory});
 }
 
@@ -71,9 +74,14 @@ try{
  for(const [rounds,stableRefreshes,showHistory] of [[30,false],[100,false],[30,true],[100,true],[30,false,true],[100,false,true]]){
   const before=baseline?await measure(baseline,rounds,stableRefreshes,showHistory):null;
   const after=await measure(current,rounds,stableRefreshes,showHistory);
-  assert.equal(after.bundledHistory,showHistory?rounds:0);
-  assert.equal(after.visibleHistory,rounds);
-  if(before)assert.equal(before.visibleHistory,rounds);
+  assert.equal(after.historySlot,false);
+  assert.equal(after.bundledHistory,0);
+  assert.equal(after.visibleHistory,0);
+  assert.equal(after.dataRows,rounds);
+  if(before?.historySlot){
+   assert.equal(before.bundledHistory,showHistory?rounds:0);
+   assert.equal(before.visibleHistory,rounds);
+  }
   console.log(JSON.stringify({engine:engine.name(),rounds,stableRefreshes,showHistory:!!showHistory,before,after,speedup:before?.milliseconds/after.milliseconds}));
  }
 }finally{await browser.close();}

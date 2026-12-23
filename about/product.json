@@ -1,0 +1,18 @@
+{
+  "theme": "lobby",
+  "name": "咩咩联机大厅",
+  "englishName": "MieMie Multiplayer Lobby",
+  "repository": "https://github.com/SheepSheepLab/MieMie-Multiplayer-Lobby",
+  "rights": "复用的展示代码保留 Copyright (C) 2026 louisSSR 及 Copyright (C) 2026 SheepSheepLab 等原声明。其他代码的版权归各自权利人。",
+  "copyright": "各项贡献的版权归相应权利人所有。",
+  "licenseTitles": {
+    "LXGW-WenKai-TC-OFL.txt": "霞鹜文楷 TC · SIL OFL 1.1",
+    "card-table-assets.md": "游戏美术与音效",
+    "eventemitter3-LICENSE": "EventEmitter3 · MIT",
+    "msgpack-LICENSE": "@msgpack/msgpack · ISC",
+    "peerjs-LICENSE": "PeerJS · MIT",
+    "peerjs-js-binarypack-LICENSE": "peerjs-js-binarypack · MIT",
+    "sdp-LICENSE": "sdp · MIT",
+    "webrtc-adapter-LICENSE.md": "webrtc-adapter · BSD-3-Clause"
+  }
+}
